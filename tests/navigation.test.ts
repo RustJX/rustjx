@@ -576,3 +576,13 @@ test("HTTP dates use the wire calendar, UTC and the rolling two-digit year", () 
     expect(httpDate(date, now)).toBeNaN();
   }
 });
+
+test("only announced UTC leap seconds round down to the preceding second", () => {
+  const now = Date.UTC(2026, 11, 6);
+  for (const date of ["Sat, 31 Dec 2016 23:59:60 GMT", "Saturday, 31-Dec-16 23:59:60 GMT", "Sat Dec 31 23:59:60 2016"]) {
+    expect(httpDate(date, now)).toBe(Date.UTC(2016, 11, 31, 23, 59, 59));
+  }
+  for (const date of ["Sat, 31 Dec 2016 12:00:60 GMT", "Sat, 31 Dec 2022 23:59:60 GMT"]) {
+    expect(httpDate(date, now)).toBeNaN();
+  }
+});

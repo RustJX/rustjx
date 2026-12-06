@@ -243,6 +243,7 @@ impl App {
             revalidator: self.revalidator,
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(self.page_concurrency)),
+            blocking_slots: Arc::new(Semaphore::new(self.page_concurrency)),
             assets,
             public_url,
             lang: self.lang,
@@ -266,6 +267,7 @@ struct Settings {
     revalidator: Revalidator,
     initialized: Mutex<bool>,
     render_slots: Arc<Semaphore>,
+    blocking_slots: Arc<Semaphore>,
     assets: Assets,
     public_url: Url,
     lang: String,
@@ -425,6 +427,15 @@ impl Page {
             props,
         };
         let site = self.site;
+        // A cancelled request frees page admission even if Tokio cannot dequeue its job yet.
+        // Keep a separate slot until the submitted closure actually exits.
+        let submission = site
+            .0
+            .blocking_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("render submission semaphore is never closed");
         let (tx, rx) = oneshot::channel();
         let job = Arc::new(Mutex::new(Some(move |tx: oneshot::Sender<Response>| {
             let permit = self.permit;
@@ -486,6 +497,7 @@ impl Page {
         // Until a worker claims the closure, the request owns its permit and props.
         let queued = Arc::downgrade(&job);
         tokio::task::spawn_blocking(move || {
+            let _submission = submission;
             if let Some(job) = queued.upgrade() {
                 let work = job.lock().unwrap().take();
                 if let Some(work) = work {
@@ -523,6 +535,7 @@ mod tests {
             revalidator: Revalidator::new(),
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(1)),
+            blocking_slots: Arc::new(Semaphore::new(1)),
             assets: ASSETS,
             public_url: Url::parse("https://example.test").unwrap(),
             lang: "en".into(),
@@ -624,18 +637,22 @@ mod tests {
                 }
             }
             let calls = Arc::new(AtomicUsize::new(0));
-            let mut first =
-                Box::pin(page(&site).render(Cancelled(calls.clone()), Metadata::default()));
-            tokio::select! { biased; _ = &mut first => panic!("worker is occupied"), _ = std::future::ready(()) => {} }
-            assert_eq!(site.0.render_slots.available_permits(), 0);
-            drop(first);
-            let next = page(&site);
+            for _ in 0..128 {
+                let mut request =
+                    Box::pin(page(&site).render(Cancelled(calls.clone()), Metadata::default()));
+                tokio::select! { biased; _ = &mut request => panic!("worker is occupied"), _ = std::future::ready(()) => {} }
+                assert_eq!(site.0.render_slots.available_permits(), 0);
+                drop(request);
+                assert_eq!(site.0.render_slots.available_permits(), 1);
+                assert_eq!(site.0.blocking_slots.available_permits(), 0);
+                // Only Settings and the single queued worker own the submission semaphore.
+                assert_eq!(Arc::strong_count(&site.0.blocking_slots), 2);
+            }
+            let mut live = Box::pin(page(&site).render((), Metadata::default()));
+            tokio::select! { biased; _ = &mut live => panic!("worker is occupied"), _ = std::future::ready(()) => {} }
             release.send(()).unwrap();
             worker.await.unwrap();
-            assert_eq!(
-                next.render((), Metadata::default()).await.status(),
-                StatusCode::OK
-            );
+            assert_eq!(live.await.status(), StatusCode::OK);
             assert_eq!(calls.load(Ordering::Relaxed), 0);
         });
     }
