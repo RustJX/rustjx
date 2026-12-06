@@ -1,9 +1,9 @@
 use std::{future::Future, io, net::SocketAddr, time::Duration};
 
-use tokio::{net::TcpListener, sync::oneshot, time};
+use tokio::{net::TcpListener, sync::oneshot};
 use url::Url;
 
-use crate::{App, metadata::public_url_allowed};
+use crate::{App, metadata::public_url_allowed, transport::Connections};
 
 /// Stack size used for Tokio workers that parse and render React bundles with Boa.
 pub const SSR_STACK_SIZE: usize = 8 * 1024 * 1024;
@@ -24,7 +24,35 @@ impl App {
         self.run(default_address, || Ok(shutdown))
     }
 
+    /// Await the built-in server from a Tokio host, including a current-thread runtime.
+    pub async fn serve_async_with_shutdown(
+        self,
+        address: impl Into<String>,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        let address = address.into();
+        tokio::task::spawn_blocking(move || self.run_private(&address, || Ok(shutdown)))
+            .await
+            .map_err(io::Error::other)?
+    }
+
     fn run<F>(self, default_address: &str, setup: impl FnOnce() -> io::Result<F>) -> io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(io::Error::other(
+                "use App::serve_async_with_shutdown or App::into_router inside a Tokio runtime",
+            ));
+        }
+        self.run_private(default_address, setup)
+    }
+
+    fn run_private<F>(
+        self,
+        default_address: &str,
+        setup: impl FnOnce() -> io::Result<F>,
+    ) -> io::Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -40,26 +68,51 @@ impl App {
             let shutdown = setup()?;
             let cache = self.revalidator();
             let timeout = self.drain_timeout;
-            let (started, draining) = oneshot::channel();
+            let (stop, stopping) = oneshot::channel();
             let router = self.into_router(url);
             println!("RustJX http://{local}");
-            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
-                shutdown.await;
-                cache.close_streams();
-                let _ = started.send(time::Instant::now());
-            }).into_future();
+            let connections = Connections::default();
+            let server = axum::serve(connections.listen(listener), router)
+                .with_graceful_shutdown(async {
+                    let _ = stopping.await;
+                })
+                .into_future();
             tokio::pin!(server);
             tokio::select! {
-                result = &mut server => result,
-                start = draining => {
-                    let start = start.map_err(io::Error::other)?;
-                    time::timeout(timeout.saturating_sub(start.elapsed()), server).await
-                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "server drain deadline expired"))?
-                }
+                result = &mut server => return result,
+                _ = shutdown => {}
             }
+            cache.close_streams();
+            let _ = stop.send(());
+            // The runtime's I/O and timer drivers can both be occupied by a
+            // handler poll. Wake the serving thread independently at the deadline.
+            let (cancel, cancelled) = std::sync::mpsc::channel::<()>();
+            let (expired, deadline) = oneshot::channel();
+            let timer = std::thread::Builder::new()
+                .name("rustjx-drain".into())
+                .spawn(move || {
+                    if cancelled.recv_timeout(timeout)
+                        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        let _ = expired.send(());
+                    }
+                });
+            if let Err(error) = timer {
+                connections.close();
+                return Err(error);
+            }
+            let result = tokio::select! {
+                biased;
+                result = &mut server => result,
+                _ = deadline => {
+                    connections.close();
+                    Err(io::Error::new(io::ErrorKind::TimedOut, "server drain deadline expired"))
+                }
+            };
+            drop(cancel);
+            result
         });
-        // Axum spawns each connection on this private runtime. Tearing it down
-        // cancels the connection tasks and drops sockets even on a pending write.
+        // A handler or blocking worker may still be running after transport cutoff.
         runtime.shutdown_timeout(Duration::ZERO);
         result
     }

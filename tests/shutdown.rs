@@ -237,3 +237,71 @@ fn caller_owned_shutdown_bounds_stalled_writes_and_preserves_signal_ownership() 
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+#[test]
+fn deadline_cuts_off_a_socket_before_a_busy_handler_yields() {
+    const CHILD: &str = "RUSTJX_BUSY_HANDLER_TEST";
+    let limit = Duration::from_secs(8);
+    if std::env::var_os(CHILD).is_some() {
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let stop = std::sync::Arc::new(std::sync::Mutex::new(Some(stop)));
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+        let app = App::new(
+            "en",
+            Assets {
+                server: "",
+                client: "",
+                styles: "",
+                pages: &[],
+            },
+        )
+        .shutdown_timeout(Duration::from_millis(100))
+        .api(
+            "/busy",
+            axum::routing::get(move || {
+                let gate = gate.clone();
+                let stop = stop.clone();
+                async move {
+                    stop.lock().unwrap().take().unwrap().send(()).unwrap();
+                    gate.lock().unwrap().recv_timeout(limit).unwrap();
+                    "released"
+                }
+            }),
+        );
+        let result = app.serve_with_shutdown("127.0.0.1:0", async { shutdown.await.unwrap() });
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        println!("timed out");
+        std::io::stdin().read_exact(&mut [0]).unwrap();
+        release.send(()).unwrap();
+        return;
+    }
+    let mut child = Server(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "deadline_cuts_off_a_socket_before_a_busy_handler_yields",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("TOKIO_WORKER_THREADS", "1")
+            .env("RUSTJX_ADDR", "127.0.0.1:0")
+            .env_remove("RUSTJX_PUBLIC_URL")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let lines = output_lines(&mut child);
+    let addr = listening(&lines, limit).unwrap();
+    let mut socket = TcpStream::connect(addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    socket
+        .write_all(b"GET /busy HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    assert_eq!(lines.recv_timeout(limit).unwrap(), "timed out");
+    assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+    child.0.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+}

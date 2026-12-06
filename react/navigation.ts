@@ -7,7 +7,7 @@ import {
 } from "./page-cache";
 const pageType = "application/vnd.rustjx.page+json";
 
-async function loadPage(url: URL, signal: AbortSignal): Promise<LoadedPage> {
+async function loadPage(url: URL, signal: AbortSignal, buildId: string, mount: string): Promise<LoadedPage> {
   const requestTime = Date.now();
   const response = await window.fetch(url.href, {
     headers: { Accept: pageType }, signal, redirect: "manual", mode: "same-origin", cache: "no-store",
@@ -39,22 +39,27 @@ async function loadPage(url: URL, signal: AbortSignal): Promise<LoadedPage> {
     httpLifetime = Date.parse(headers.get("expires")!) - (Number.isFinite(date) ? date : received) - currentAge;
   }
   const page: PageData = await response.json();
-  const lifetime = Math.min((page.cacheSeconds ?? 0) * 1000, httpLifetime);
+  if (!buildId || page.buildId !== buildId || (page.mount ?? "") !== mount) throw new Error("Document navigation required");
+  const lifetime = page.sessionIndependent === true ? Math.min((page.cacheSeconds ?? 0) * 1000, httpLifetime) : 0;
   const expiresAt = response.ok && lifetime > 0 ? received + lifetime : 0;
   return { page, href: finalUrl.href, expiresAt, noStore };
 }
 
-function localLink(event: Event) {
+function localLink(event: Event, mount: string) {
   const link = (event.target as Element | null)?.closest?.<HTMLAnchorElement>("a[data-rustjx-link][href]");
   if (!link || link.hasAttribute("download") || link.relList.contains("external")) return;
   const target = link.target || document.querySelector("base[target]")?.getAttribute("target");
   if (target && target.toLowerCase() !== "_self") return;
   const url = new URL(link.href);
-  if (["http:", "https:"].includes(url.protocol) && url.origin === window.location.origin) return { link, url };
+  if (["http:", "https:"].includes(url.protocol) && url.origin === window.location.origin
+      && (!mount || url.pathname === mount || url.pathname.startsWith(mount + "/"))) return { link, url };
 }
 
 export function startNavigation(initial: Omit<PageData, "head">, render: (page: PageData, path: string) => void) {
   const scroll = scrollHistory();
+  const mount = initial.mount ?? "";
+  let independent = initial.sessionIndependent === true;
+  let reveal: (() => void) | undefined;
   let connected = false;
   let displayed = window.location.pathname + window.location.search;
   let selectedPath = displayed;
@@ -65,7 +70,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
     const marks = new Set<string>();
     let invalid = false;
     let tokens: string[] = [];
-    const loading = loadPage(url, signal).then(result => {
+    const loading = loadPage(url, signal, initial.buildId, mount).then(result => {
       tokens = result.page.revalidation?.keys ?? [];
       return result;
     });
@@ -145,7 +150,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
     const attempt = new AbortController();
     lease = attempt;
     void withStreamSlot(attempt.signal, () => {
-      const stream = new window.EventSource("/_rustjx/revalidation?since=" + encodeURIComponent(cursor!));
+      const stream = new window.EventSource(mount + "/_rustjx/revalidation?since=" + encodeURIComponent(cursor!));
       source = stream;
       stream.onmessage = event => {
         if (source !== stream) return;
@@ -172,8 +177,17 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
     });
   }
   if (initial.cacheSeconds || document.querySelector("a[data-rustjx-prefetch]")) subscribe();
-  window.addEventListener("pagehide", () => {
-    if (displayed === window.location.pathname + window.location.search) scroll.save();
+  window.addEventListener("pagehide", event => {
+    if (event?.persisted && !independent && !reveal) {
+      // The snapshot may be painted before pageshow. Keep session data hidden
+      // until a response from the current session replaces the frozen document.
+      const style = document.documentElement.style;
+      const display = style.getPropertyValue("display");
+      const priority = style.getPropertyPriority("display");
+      style.setProperty("display", "none", "important");
+      reveal = () => style.setProperty("display", display, priority);
+    }
+    if (displayed === window.location.pathname + window.location.search) scroll.saveSelected();
     pending?.controller.abort();
     clearPrefetches();
     disconnect();
@@ -183,13 +197,14 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
     scroll.select();
     selectedPath = window.location.pathname + window.location.search;
     subscribe();
-    if (window.location.pathname + window.location.search !== displayed) {
+    if (!independent) invalidate();
+    if (!independent || selectedPath !== displayed) {
       void visit(new URL(window.location.href), true, true);
     }
   });
 
   function prefetch(event: Event) {
-    const destination = localLink(event);
+    const destination = localLink(event, mount);
     if (!destination?.link.hasAttribute("data-rustjx-prefetch")) return;
     const { url } = destination;
     if (!connected) {
@@ -259,7 +274,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       if (traversal) {
         if (target.href !== window.location.href) window.history.replaceState(window.history.state, "", target.href);
       } else {
-        if (displayed === window.location.pathname + window.location.search) scroll.save();
+        if (displayed === window.location.pathname + window.location.search) scroll.saveSelected();
         scroll.push(target.href);
         replaceOnFailure = true;
       }
@@ -272,6 +287,9 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       else forgetPage(displayed);
       const offset = restoration?.offset();
       render(page, target.pathname);
+      independent = page.sessionIndependent === true;
+      reveal?.();
+      reveal = undefined;
 
       const template = document.createElement("template");
       template.innerHTML = page.head;
@@ -290,7 +308,8 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
         }
         let fragment = target.hash.slice(1);
         try { fragment = decodeURIComponent(fragment); } catch { /* A literal fragment can contain %. */ }
-        const anchor = fragment && document.getElementById(fragment);
+        const anchor = fragment && (document.getElementById(fragment)
+          ?? Array.from(document.getElementsByName(fragment)).find(node => node.localName === "a"));
         if (anchor) anchor.scrollIntoView();
         else window.scrollTo(0, 0);
       }
@@ -314,14 +333,14 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
 
   document.addEventListener("click", event => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    const destination = localLink(event);
+    const destination = localLink(event, mount);
     if (!destination) return;
     const { url } = destination;
     if (url.pathname + url.search === displayed && displayed === window.location.pathname + window.location.search) {
       pending?.controller.abort();
       if (!url.hash && url.href === window.location.href) {
         event.preventDefault();
-        if (!connected || !cachedPage(displayed)) void visit(url, true);
+        if (!independent || !connected || !cachedPage(displayed)) void visit(url, true);
       }
       return;
     }
@@ -330,7 +349,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
   });
 
   window.addEventListener("popstate", () => {
-    if (displayed === selectedPath) scroll.save();
+    if (displayed === selectedPath) scroll.saveOutgoing();
     scroll.select();
     selectedPath = window.location.pathname + window.location.search;
     pending?.controller.abort();

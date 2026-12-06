@@ -68,14 +68,15 @@ function rustString(text: string) {
 
 const [server, client] = await Promise.all([bundle("server"), bundle("client")]);
 // Publish these immutable files to a shared asset origin before a rolling deployment.
+const styles = await readFile("app/style.css", "utf8");
 const publicAssets = join("dist", "public", "assets");
 await mkdir(publicAssets, { recursive: true });
-for (const [body, extension] of [[client, "js"], [await readFile("app/style.css", "utf8"), "css"]]) {
+for (const [body, extension] of [[client, "js"], [styles, "css"]]) {
   const digest = createHash("sha256").update(body).digest("hex");
   await publish(join(publicAssets, `rustjx-v1-${digest}.${extension}`), body);
 }
 // Cargo reads one immutable snapshot even if two builds publish concurrently.
-const snapshot = `(${rustString(server)},${rustString(client)},&[${pages.map(rustString).join(",")}])\n`;
+const snapshot = `(${rustString(server)},${rustString(client)},${rustString(styles)},&[${pages.map(rustString).join(",")}])\n`;
 await publish(join("dist", "assets.rs"), snapshot);
 
 async function publish(destination: string, text: string) {

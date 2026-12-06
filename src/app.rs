@@ -37,13 +37,13 @@ pub struct Assets {
 #[macro_export]
 macro_rules! assets {
     () => {{
-        let (server, client, pages) =
+        let (server, client, styles, pages) =
             include!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/assets.rs"));
         $crate::Assets {
             server,
             client,
             pages,
-            styles: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/app/style.css")),
+            styles,
         }
     }};
 }
@@ -52,6 +52,7 @@ macro_rules! assets {
 struct PageRoute(String);
 
 pub struct App {
+    schema_version: String,
     engine: Router<Site>,
     client_assets: ClientAssets,
     pub(crate) drain_timeout: Duration,
@@ -70,6 +71,7 @@ pub struct App {
 impl App {
     pub fn new(lang: &str, assets: Assets) -> Self {
         Self {
+            schema_version: String::new(),
             engine: Router::new()
                 .route(assets::EVENTS, get(events))
                 .route(assets::VERSIONED, get(assets::versioned))
@@ -132,6 +134,12 @@ impl App {
     /// Maximum number of live revalidation subscriptions per server instance.
     pub fn stream_limit(mut self, limit: usize) -> Self {
         self.stream_limit = limit;
+        self
+    }
+
+    /// Change this when Rust changes a props contract independently of the React assets.
+    pub fn schema_version(mut self, version: impl Into<String>) -> Self {
+        self.schema_version = version.into();
         self
     }
 
@@ -212,7 +220,11 @@ impl App {
         let rule = Rule::new(source, destination, kind);
         self.redirects = self.redirects.route(
             source,
-            any(move |uri: axum::http::Uri| async move { rule.respond(&uri) }),
+            any(
+                move |original: axum::extract::OriginalUri, uri: axum::http::Uri| async move {
+                    rule.respond(&uri, crate::mount_path(Some(&original), &uri))
+                },
+            ),
         );
         self
     }
@@ -226,6 +238,7 @@ impl App {
         );
         let assets = self.assets;
         let site = Site(Arc::new(Settings {
+            build_id: assets.compatibility_id(&self.schema_version),
             client_assets: self.client_assets,
             revalidator: self.revalidator,
             initialized: Mutex::new(false),
@@ -248,6 +261,7 @@ impl App {
 }
 
 struct Settings {
+    build_id: String,
     client_assets: ClientAssets,
     revalidator: Revalidator,
     initialized: Mutex<bool>,
@@ -276,6 +290,8 @@ const PAGE_MEDIA_TYPE: &str = "application/vnd.rustjx.page+json";
 
 /// Extract in an Axum page handler alongside Path, Query or other extractors.
 pub struct Page {
+    mount: String,
+    session_independent: bool,
     permit: OwnedSemaphorePermit,
     cache_control: HeaderValue,
     stamp: PageStamp,
@@ -300,6 +316,8 @@ impl FromRequestParts<Site> for Page {
             .map(|r| r.0.as_str())
             .unwrap_or("/");
         Ok(Self {
+            mount: crate::mount_path(parts.extensions.get(), &parts.uri).to_owned(),
+            session_independent: false,
             permit,
             cache_control: HeaderValue::from_static("private"),
             stamp: site.0.revalidator.stamp(parts.uri.path(), route),
@@ -316,6 +334,13 @@ impl FromRequestParts<Site> for Page {
 }
 
 impl Page {
+    /// Declare that this entire representation is the same across sessions.
+    /// A positive client cache lifetime can then enable reuse by URL.
+    pub fn session_independent(mut self) -> Self {
+        self.session_independent = true;
+        self
+    }
+
     /// HTTP policy for the HTML and navigation representations of this page.
     pub fn cache_control(mut self, value: HeaderValue) -> Self {
         self.cache_control = value;
@@ -374,16 +399,25 @@ impl Page {
         let bundle = settings.assets.server;
         #[derive(Serialize)]
         struct Input<T> {
+            #[serde(rename = "buildId")]
+            build_id: String,
+            mount: String,
+            #[serde(rename = "sessionIndependent")]
+            session_independent: bool,
             view: String,
             props: T,
             #[serde(rename = "cacheSeconds")]
             cache_seconds: u64,
             revalidation: PageStamp,
         }
+        let mount = escape(&self.mount);
         let input = Input {
+            build_id: settings.build_id.clone(),
+            mount: self.mount,
+            session_independent: self.session_independent,
             view: self.route,
             revalidation: self.stamp,
-            cache_seconds: if status == StatusCode::OK {
+            cache_seconds: if self.session_independent && status == StatusCode::OK {
                 self.client_cache.as_secs()
             } else {
                 0
@@ -430,7 +464,7 @@ impl Page {
                 let script = &site.0.client_assets.script;
                 let stylesheet = &site.0.client_assets.stylesheet;
                 result.map(|page| (status, Html(format!(
-                        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{head}<link rel="stylesheet" href="{stylesheet}"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="{script}"></script></body></html>"#,
+                        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{head}<link rel="stylesheet" href="{mount}{stylesheet}"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="{mount}{script}"></script></body></html>"#,
                         page.html, page.props_json
                     ))).into_response()).map_err(server_error)
             };
@@ -472,6 +506,7 @@ mod tests {
 
     fn site() -> Site {
         Site(Arc::new(Settings {
+            build_id: ASSETS.compatibility_id(""),
             client_assets: ClientAssets::new(ASSETS),
             revalidator: Revalidator::new(),
             initialized: Mutex::new(false),
@@ -486,6 +521,8 @@ mod tests {
 
     fn page(site: &Site) -> Page {
         Page {
+            mount: String::new(),
+            session_independent: false,
             permit: site.0.render_slots.clone().try_acquire_owned().unwrap(),
             cache_control: HeaderValue::from_static("private"),
             stamp: site.0.revalidator.stamp("/", "/"),

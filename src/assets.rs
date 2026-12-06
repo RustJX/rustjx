@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::{
     extract::{Path, State},
@@ -17,6 +17,17 @@ pub(crate) const EVENTS: &str = "/_rustjx/revalidation";
 pub(crate) fn versioned_path(path: &str) -> bool {
     path.strip_prefix("/assets/rustjx-v1-")
         .is_some_and(|name| !name.is_empty() && !name.contains('/'))
+}
+
+impl Assets {
+    pub(crate) fn compatibility_id(self, schema_version: &str) -> String {
+        let mut hash = Sha256::new();
+        for part in [self.server, self.client, self.styles, schema_version] {
+            hash.update((part.len() as u64).to_be_bytes());
+            hash.update(part.as_bytes());
+        }
+        format!("{:x}", hash.finalize())
+    }
 }
 
 #[derive(Default)]
@@ -47,8 +58,14 @@ impl ClientAssets {
     }
 }
 
-pub(crate) async fn versioned(State(site): State<Site>, Path(name): Path<String>) -> Response {
-    match site.client_assets().files.get(&name) {
+pub(crate) async fn versioned(
+    State(site): State<Site>,
+    Path(params): Path<HashMap<String, String>>,
+) -> Response {
+    match params
+        .get("name")
+        .and_then(|name| site.client_assets().files.get(name))
+    {
         Some(&(content, media)) => (
             [
                 (header::CONTENT_TYPE, media),

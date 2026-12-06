@@ -30,7 +30,8 @@ export function scrollHistory() {
     if (positions.size > 256) positions.delete(positions.keys().next().value!);
   }
   return {
-    save,
+    saveSelected() { current = entry(); save(); },
+    saveOutgoing: save,
     push(href: string) {
       history.pushState({ rustjxEntry: prefix + "-" + ++sequence }, "", href);
       current = entry();

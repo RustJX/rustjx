@@ -69,7 +69,7 @@ impl Rule {
         Self { segments, kind }
     }
 
-    pub(crate) fn respond(&self, uri: &Uri) -> Response {
+    pub(crate) fn respond(&self, uri: &Uri, mount: &str) -> Response {
         let path: Vec<_> = uri.path().split('/').collect();
         let mut target = self
             .segments
@@ -81,6 +81,7 @@ impl Rule {
             .collect::<Vec<_>>()
             .join("/")
             .replace('\\', "%5C");
+        target.insert_str(0, mount);
         if let Some(query) = uri.query() {
             target.push('?');
             target.push_str(query);
@@ -105,7 +106,7 @@ mod tests {
     #[test]
     fn see_other_returns_location_and_query() {
         let rule = Rule::new("/submit/{id}", "/done/{id}", RedirectKind::SeeOther);
-        let response = rule.respond(&"/submit/42?from=edit".parse().unwrap());
+        let response = rule.respond(&"/submit/42?from=edit".parse().unwrap(), "");
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(response.headers()[header::LOCATION], "/done/42?from=edit");
     }

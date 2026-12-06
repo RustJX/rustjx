@@ -7,6 +7,7 @@ mod metadata;
 mod redirect;
 mod revalidation;
 mod server;
+mod transport;
 
 pub use app::{App, Assets, Page, Site};
 pub use metadata::Metadata;
@@ -16,6 +17,25 @@ pub use server::SSR_STACK_SIZE;
 
 use boa_engine::{Context, JsValue, Source, js_string};
 use serde::Serialize;
+
+// Axum retains the original URI when nesting strips a prefix from the request.
+fn mount_path<'a>(
+    original: Option<&'a axum::extract::OriginalUri>,
+    uri: &axum::http::Uri,
+) -> &'a str {
+    let Some(original) = original else { return "" };
+    let path = original.0.path();
+    let prefix = if uri.path() == "/" {
+        path.trim_end_matches('/')
+    } else {
+        path.strip_suffix(uri.path()).unwrap_or("")
+    };
+    if prefix.starts_with("//") || prefix.contains('\\') {
+        ""
+    } else {
+        prefix
+    }
+}
 
 /// Matcher identity for a whole-segment capture in a generated page route.
 fn capture_shape(segment: &str) -> Option<&'static str> {

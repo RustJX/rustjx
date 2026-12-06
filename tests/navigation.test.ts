@@ -17,7 +17,7 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
   const fallbacks: string[][] = [];
   const pushes: string[] = [];
   const renders: unknown[] = [];
-  const requests: { href: string; init: RequestInit; reject: () => void; finish: (ttl?: number, policy?: string, status?: number, headers?: Record<string, string>, epoch?: string, revision?: string) => void }[] = [];
+  const requests: { href: string; init: RequestInit; reject: () => void; finish: (ttl?: number, policy?: string, status?: number, headers?: Record<string, string>, epoch?: string, revision?: string, independent?: boolean, buildId?: string) => void }[] = [];
   const listeners = new Map<string, Function>();
   const timers = new Map<number, Function>();
   const props = { textContent: "" };
@@ -46,10 +46,10 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
     fetch(href: string, init: RequestInit) {
       return new Promise((resolve, reject) => {
         const version = requests.length + 1;
-        requests.push({ href, init, reject: () => reject(new TypeError("fetch failed")), finish(ttl = 300, policy = "", status = 200, headers = {}, epoch = "replicaA", revision = "0") {
+        requests.push({ href, init, reject: () => reject(new TypeError("fetch failed")), finish(ttl = 300, policy = "", status = 200, headers = {}, epoch = "replicaA", revision = "0", independent = true, buildId = "release-a") {
           resolve({ ok: status === 200, status, url: href,
             headers: new Headers({ "Content-Type": "application/vnd.rustjx.page+json", "Cache-Control": policy, ...headers }),
-            json: async () => ({ view: "post", props: { version, text: "<<example" }, head: "", cacheSeconds: ttl, revalidation: { cursor: epoch + "-" + revision, keys: [] } }),
+            json: async () => ({ buildId, sessionIndependent: independent, view: "post", props: { version, text: "<<example" }, head: "", cacheSeconds: ttl, revalidation: { cursor: epoch + "-" + revision, keys: [] } }),
           });
         } });
       });
@@ -63,7 +63,7 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
   };
   restoreGlobals.push(mockGlobal("window", window));
   restoreGlobals.push(mockGlobal("document", document));
-  startNavigation({ view: "initial", props: {}, cacheSeconds: initialLifetime, revalidation: { keys: [], cursor: "replicaA-0" } },
+  startNavigation({ buildId: "release-a", sessionIndependent: true, view: "initial", props: {}, cacheSeconds: initialLifetime, revalidation: { keys: [], cursor: "replicaA-0" } },
     page => renders.push(page.props));
   const ready = () => streams.at(-1)!.onmessage!({ data: "ready", lastEventId: "replicaA-1" });
   if (initialLifetime) ready();
@@ -419,4 +419,89 @@ test("navigation accepts a mixed-case page media type with parameters", async ()
   await settle();
   expect(tab.renders.length).toBe(1);
   expect(tab.fallbacks).toEqual([]);
+});
+
+test("a private article is fetched again after switching accounts, including an exact self-link", async () => {
+  const tab = browser();
+  const account = (i: number) => tab.requests[i].finish(300, "private", 200, {}, "replicaA", "1", false);
+  tab.hover("/account");
+  account(0);
+  await settle();
+  tab.click("/account");
+  account(1);
+  await settle();
+  tab.click("/account");
+  expect(tab.requests.length).toBe(3);
+  account(2);
+  await settle();
+  tab.click("/public");
+  tab.requests[3].finish();
+  await settle();
+  tab.click("/account");
+  expect(tab.requests.length).toBe(5);
+  account(4);
+  await settle();
+  expect(tab.renders.at(-1)).toMatchObject({ version: 5 });
+});
+
+test("incompatible page data falls back before rendering the existing view", async () => {
+  const tab = browser();
+  tab.click("/post");
+  tab.requests[0].finish(300, "", 200, {}, "replicaB", "1", true, "release-b");
+  await settle();
+  expect(tab.renders).toEqual([]);
+  expect(tab.fallbacks).toEqual([["assign", "https://example.test/post"]]);
+});
+
+test("a foreign same-URL history push saves its own scroll offset", async () => {
+  const tab = browser(0);
+  const state = { app: 42 };
+  tab.window.history.pushState(state, "", tab.location.href);
+  const key = tab.window.navigation!.currentEntry.key;
+  tab.window.scrollY = 940;
+  tab.click("/short");
+  tab.requests[0].finish(0);
+  await settle();
+  tab.location.pathname = "/start";
+  tab.window.history.state = state;
+  tab.window.navigation!.currentEntry.key = key;
+  tab.listeners.get("popstate")!();
+  tab.requests[1].finish(0);
+  await settle();
+  expect(tab.window.scrollY).toBe(940);
+  expect(tab.window.history.state).toBe(state);
+});
+
+for (const hasId of [false, true]) test("cross-page fragments match named anchors, ID present=" + hasId, async () => {
+  const tab = browser(0);
+  const seen: string[] = [];
+  Object.assign(document, {
+    getElementById: (id: string) => id !== "section" ? tab.props : hasId ? { scrollIntoView: () => seen.push("id") } : null,
+    getElementsByName: () => [{ localName: "input" }, { localName: "a", scrollIntoView: () => seen.push("name") }],
+  });
+  tab.click("/post#section");
+  tab.requests[0].finish(0);
+  await settle();
+  expect(seen).toEqual([hasId ? "id" : "name"]);
+});
+
+test("persisted session-sensitive DOM stays hidden until the fresh response renders", async () => {
+  const tab = browser();
+  const values = new Map<string,string>();
+  Object.assign(document, { documentElement: { style: {
+    getPropertyValue: (key: string) => values.get(key) ?? "",
+    getPropertyPriority: () => "",
+    setProperty: (key: string, value: string) => values.set(key, value),
+  } } });
+  tab.click("/account");
+  tab.requests[0].finish(300, "private", 200, {}, "replicaA", "1", false);
+  await settle();
+  tab.listeners.get("pagehide")!({ persisted: true });
+  tab.listeners.get("pageshow")!({ persisted: true });
+  expect(values.get("display")).toBe("none");
+  expect(tab.requests.length).toBe(2);
+  tab.requests[1].finish(300, "private", 200, {}, "replicaA", "1", false);
+  await settle();
+  expect(values.get("display")).toBe("");
+  expect(tab.renders.at(-1)).toMatchObject({ version: 2 });
 });
