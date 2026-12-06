@@ -12,7 +12,7 @@ async function loadPage(url: URL, signal: AbortSignal): Promise<LoadedPage> {
   const response = await window.fetch(url.href, {
     headers: { Accept: pageType }, signal, redirect: "manual", mode: "same-origin", cache: "no-store",
   });
-  if (response.redirected || !response.url || new URL(response.url).origin !== window.location.origin || (!response.ok && response.status !== 404) || response.headers.get("content-type")?.split(";")[0] !== pageType) {
+  if (response.redirected || !response.url || new URL(response.url).origin !== window.location.origin || (!response.ok && response.status !== 404) || response.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== pageType) {
     // Initiate cancellation without making document fallback wait for the producer.
     void response.body?.cancel().catch(() => {});
     throw new Error("Document navigation required");
@@ -281,7 +281,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
         JSON.stringify({ view: page.view, props: page.props }).replace(/</g, "\\u003c");
 
       restoration?.release();
-      if (offset) window.scrollTo(...offset);
+      if (offset && window.history.scrollRestoration !== "manual") window.scrollTo(...offset);
       if (!traversal) {
         const heading = document.querySelector<HTMLElement>("main h1");
         if (heading) {
@@ -296,7 +296,13 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       }
     } catch {
       if (!request.signal.aborted) {
-        if (replaceOnFailure && url.href === window.location.href) window.location.reload();
+        const selected = window.location;
+        if (url.pathname === selected.pathname && url.search === selected.search
+            && (replaceOnFailure || displayed !== key)) {
+          // Finish the already-selected traversal entry with the requested fragment.
+          if (url.href !== selected.href) window.history.replaceState(window.history.state, "", url.href);
+          selected.reload();
+        }
         else if (replaceOnFailure) window.location.replace(url.href);
         else window.location.assign(url.href);
       }

@@ -1,8 +1,8 @@
 // Run from the application's directory. Both targets compile the same route tree.
 import { discoverViews } from "./routes";
 import { createRequire } from "node:module";
-import { mkdir, rename, rm, writeFile } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
 import { dirname, join, resolve, sep } from "node:path";
 
 const requireApp = createRequire(resolve("package.json"));
@@ -67,13 +67,23 @@ function rustString(text: string) {
 }
 
 const [server, client] = await Promise.all([bundle("server"), bundle("client")]);
+// Publish these immutable files to a shared asset origin before a rolling deployment.
+const publicAssets = join("dist", "public", "assets");
+await mkdir(publicAssets, { recursive: true });
+for (const [body, extension] of [[client, "js"], [await readFile("app/style.css", "utf8"), "css"]]) {
+  const digest = createHash("sha256").update(body).digest("hex");
+  await publish(join(publicAssets, `rustjx-v1-${digest}.${extension}`), body);
+}
 // Cargo reads one immutable snapshot even if two builds publish concurrently.
 const snapshot = `(${rustString(server)},${rustString(client)},&[${pages.map(rustString).join(",")}])\n`;
-await mkdir("dist", { recursive: true });
-const temporary = join("dist", `assets-${randomUUID()}.tmp`);
-try {
-  await writeFile(temporary, snapshot, { flag: "wx" });
-  await rename(temporary, "dist/assets.rs");
-} finally {
-  await rm(temporary, { force: true });
+await publish(join("dist", "assets.rs"), snapshot);
+
+async function publish(destination: string, text: string) {
+  const temporary = destination + "." + randomUUID() + ".tmp";
+  try {
+    await writeFile(temporary, text, { flag: "wx" });
+    await rename(temporary, destination);
+  } finally {
+    await rm(temporary, { force: true });
+  }
 }

@@ -44,7 +44,7 @@ export function scrollHistory() {
       if (current === undefined && root && history.scrollRestoration !== "manual"
           && (untaggedWidth > root.scrollWidth || untaggedHeight > root.scrollHeight)) {
         spacer = document.createElement("div");
-        spacer.style.cssText = "position:absolute;top:0;left:0;visibility:hidden;pointer-events:none;";
+        spacer.style.cssText = "position:absolute;inset-inline-start:0;inset-block-start:0;visibility:hidden;pointer-events:none;";
         spacer.style.width = untaggedWidth + "px";
         spacer.style.height = untaggedHeight + "px";
         document.documentElement.append(spacer);
@@ -56,8 +56,9 @@ export function scrollHistory() {
       if (spacer) signal.addEventListener("abort", release, { once: true });
       return {
         offset(): [number, number] | undefined {
+          if (history.scrollRestoration === "manual") return;
           if (current !== undefined) return positions.get(current);
-          if (history.scrollRestoration !== "manual") return [window.scrollX, window.scrollY];
+          return [window.scrollX, window.scrollY];
         },
         release,
       };

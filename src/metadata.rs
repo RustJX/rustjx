@@ -16,7 +16,12 @@ pub struct Metadata {
 
 pub(crate) fn public_url_allowed(url: &Url) -> bool {
     matches!(url.scheme(), "http" | "https")
-        && url.has_host()
+        && match url.host() {
+            Some(url::Host::Ipv4(ip)) => !ip.is_unspecified(),
+            Some(url::Host::Ipv6(ip)) => !ip.is_unspecified(),
+            Some(url::Host::Domain(_)) => true,
+            None => false,
+        }
         && url.username().is_empty()
         && url.password().is_none()
 }

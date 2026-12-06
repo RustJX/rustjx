@@ -1,0 +1,135 @@
+use std::{future::Future, io, net::SocketAddr, time::Duration};
+
+use tokio::{net::TcpListener, sync::oneshot, time};
+use url::Url;
+
+use crate::{App, metadata::public_url_allowed};
+
+/// Stack size used for Tokio workers that parse and render React bundles with Boa.
+pub const SSR_STACK_SIZE: usize = 8 * 1024 * 1024;
+
+impl App {
+    /// Process-lifetime entry point. Tokio installs process-wide signal handlers on Unix.
+    pub fn serve(self, default_address: &str) -> io::Result<()> {
+        self.run(default_address, shutdown_signal)
+    }
+
+    /// Run on a private SSR runtime with a caller-owned shutdown future.
+    /// This entry point installs no process signal handlers.
+    pub fn serve_with_shutdown(
+        self,
+        default_address: &str,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        self.run(default_address, || Ok(shutdown))
+    }
+
+    fn run<F>(self, default_address: &str, setup: impl FnOnce() -> io::Result<F>) -> io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .thread_stack_size(SSR_STACK_SIZE)
+            .enable_all()
+            .build()?;
+        let result = runtime.block_on(async {
+            let address = std::env::var("RUSTJX_ADDR").unwrap_or_else(|_| default_address.into());
+            let listener = TcpListener::bind(address).await?;
+            let local = listener.local_addr()?;
+            let url = public_origin(local, std::env::var("RUSTJX_PUBLIC_URL").ok())?;
+            let shutdown = setup()?;
+            let cache = self.revalidator();
+            let timeout = self.drain_timeout;
+            let (started, draining) = oneshot::channel();
+            let router = self.into_router(url);
+            println!("RustJX http://{local}");
+            let server = axum::serve(listener, router).with_graceful_shutdown(async move {
+                shutdown.await;
+                cache.close_streams();
+                let _ = started.send(time::Instant::now());
+            }).into_future();
+            tokio::pin!(server);
+            tokio::select! {
+                result = &mut server => result,
+                start = draining => {
+                    let start = start.map_err(io::Error::other)?;
+                    time::timeout(timeout.saturating_sub(start.elapsed()), server).await
+                        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "server drain deadline expired"))?
+                }
+            }
+        });
+        // Axum spawns each connection on this private runtime. Tearing it down
+        // cancels the connection tasks and drops sockets even on a pending write.
+        runtime.shutdown_timeout(Duration::ZERO);
+        result
+    }
+}
+
+fn public_origin(local: SocketAddr, configured: Option<String>) -> io::Result<Url> {
+    let origin = match configured {
+        Some(origin) => origin,
+        None if local.ip().is_unspecified() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "set RUSTJX_PUBLIC_URL when binding to a wildcard address",
+            ));
+        }
+        None => format!("http://{local}"),
+    };
+    let url = Url::parse(&origin).map_err(io::Error::other)?;
+    if !public_url_allowed(&url) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a credential-free HTTP(S) public URL with a concrete host",
+        ));
+    }
+    Ok(url)
+}
+
+#[cfg(unix)]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+    })
+}
+
+#[cfg(windows)]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    let mut close = tokio::signal::windows::ctrl_break()?;
+    Ok(async move {
+        tokio::select! { _ = interrupt.recv() => {}, _ = close.recv() => {} }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn wildcard_listeners_require_a_concrete_public_origin() {
+        for bind in ["0.0.0.0:8080", "[::]:8080"] {
+            let local = bind.parse().unwrap();
+            assert!(
+                public_origin(local, None)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("RUSTJX_PUBLIC_URL")
+            );
+            let base = public_origin(local, Some("https://blog.example".into())).unwrap();
+            let metadata = crate::Metadata {
+                canonical: Some("/posts".into()),
+                ..Default::default()
+            };
+            assert!(metadata.head(&base).contains("https://blog.example/posts"));
+            assert!(public_origin(local, Some(format!("http://{local}"))).is_err());
+        }
+        let local = "127.0.0.1:8080".parse().unwrap();
+        assert_eq!(
+            public_origin(local, None).unwrap().as_str(),
+            "http://127.0.0.1:8080/"
+        );
+    }
+}

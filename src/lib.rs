@@ -2,14 +2,17 @@
 //! The application bundle must provide a global `rustjxRender(props)` function.
 
 mod app;
+mod assets;
 mod metadata;
 mod redirect;
 mod revalidation;
+mod server;
 
 pub use app::{App, Assets, Page, Site};
 pub use metadata::Metadata;
 pub use redirect::RedirectKind;
 pub use revalidation::{InvalidRevalidationPath, Revalidator};
+pub use server::SSR_STACK_SIZE;
 
 use boa_engine::{Context, JsValue, Source, js_string};
 use serde::Serialize;

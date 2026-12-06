@@ -376,3 +376,47 @@ for (const via of ["hover", "click"] as const) {
     expect(tab.fallbacks.length).toBe(via === "click" ? 1 : 0);
   });
 }
+
+for (const mode of ["auto", "manual", "switch during render"]) {
+  test("tagged traversal respects scroll restoration: " + mode, async () => {
+    const tab = browser(0);
+    tab.window.scrollY = 800;
+    tab.click("/short");
+    tab.requests[0].finish(0);
+    await settle();
+    const history = Object.assign(tab.window.history, { scrollRestoration: mode === "manual" ? "manual" : "auto" });
+    tab.location.pathname = "/start";
+    tab.window.navigation!.currentEntry.key = "initial";
+    const scroll = spyOn(tab.window, "scrollTo");
+    tab.renders.push = () => {
+      if (mode === "switch during render") history.scrollRestoration = "manual";
+      tab.window.scrollY = 25;
+      return 0;
+    };
+    tab.listeners.get("popstate")!();
+    tab.requests[1].finish(0);
+    await settle();
+    expect(scroll.mock.calls.length).toBe(mode === "auto" ? 1 : 0);
+    expect(tab.window.scrollY).toBe(mode === "auto" ? 800 : 25);
+  });
+}
+
+test("a failed fragment click during Back reloads the selected entry", async () => {
+  const tab = browser(0);
+  tab.location.pathname = "/back";
+  tab.listeners.get("popstate")!();
+  tab.click("/back#target");
+  tab.requests[1].reject();
+  await settle();
+  expect(tab.fallbacks).toEqual([["reload", "https://example.test/back#target"]]);
+  expect(tab.pushes).toEqual([]);
+});
+
+test("navigation accepts a mixed-case page media type with parameters", async () => {
+  const tab = browser(0);
+  tab.click("/post");
+  tab.requests[0].finish(0, "", 200, { "Content-Type": "Application/Vnd.RustJX.Page+Json ; charset=UTF-8" });
+  await settle();
+  expect(tab.renders.length).toBe(1);
+  expect(tab.fallbacks).toEqual([]);
+});

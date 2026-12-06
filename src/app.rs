@@ -1,6 +1,5 @@
 use std::{
     collections::BTreeMap,
-    io,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -19,6 +18,7 @@ use url::Url;
 
 use crate::{
     Metadata, RedirectKind, Revalidator,
+    assets::{self, ClientAssets},
     metadata::{escape, public_url_allowed},
     redirect::Rule,
     render,
@@ -52,6 +52,9 @@ macro_rules! assets {
 struct PageRoute(String);
 
 pub struct App {
+    engine: Router<Site>,
+    client_assets: ClientAssets,
+    pub(crate) drain_timeout: Duration,
     page_concurrency: usize,
     stream_limit: usize,
     revalidator: Revalidator,
@@ -67,6 +70,35 @@ pub struct App {
 impl App {
     pub fn new(lang: &str, assets: Assets) -> Self {
         Self {
+            engine: Router::new()
+                .route(assets::EVENTS, get(events))
+                .route(assets::VERSIONED, get(assets::versioned))
+                .route(
+                    assets::CLIENT,
+                    get(move || async move {
+                        (
+                            [
+                                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                                (header::CACHE_CONTROL, "no-cache"),
+                            ],
+                            assets.client,
+                        )
+                    }),
+                )
+                .route(
+                    assets::STYLES,
+                    get(move || async move {
+                        (
+                            [
+                                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                                (header::CACHE_CONTROL, "no-cache"),
+                            ],
+                            assets.styles,
+                        )
+                    }),
+                ),
+            client_assets: ClientAssets::new(assets),
+            drain_timeout: Duration::from_secs(30),
             page_concurrency: std::thread::available_parallelism().map_or(1, |n| n.get()),
             stream_limit: 256,
             router: Router::new(),
@@ -103,6 +135,18 @@ impl App {
         self
     }
 
+    /// Also serve the content-addressed script and stylesheet of another release.
+    pub fn retain_assets(mut self, assets: Assets) -> Self {
+        self.client_assets.insert(assets);
+        self
+    }
+
+    /// Maximum time to drain connections after a built-in server begins shutdown.
+    pub fn shutdown_timeout(mut self, timeout: Duration) -> Self {
+        self.drain_timeout = timeout;
+        self
+    }
+
     /// Register defaults at "/" or a section, e.g. "/blog".
     pub fn layout_metadata(mut self, route: &str, metadata: Metadata) -> Self {
         self.metadata.insert(route.to_owned(), metadata);
@@ -132,6 +176,11 @@ impl App {
         T: 'static,
     {
         assert!(
+            !matches!(route, assets::EVENTS | assets::CLIENT | assets::STYLES)
+                && !assets::versioned_path(route),
+            "GET {route} is reserved by RustJX"
+        );
+        assert!(
             self.assets.pages.contains(&route),
             "missing React page for {route}"
         );
@@ -143,7 +192,17 @@ impl App {
         self
     }
 
+    #[track_caller]
     pub fn api(mut self, route: &str, methods: MethodRouter<Site>) -> Self {
+        assert!(
+            !assets::versioned_path(route),
+            "{route} is reserved for RustJX assets"
+        );
+        if matches!(route, assets::EVENTS | assets::CLIENT | assets::STYLES) {
+            // Axum checks method overlap here and reports the reserved method and path.
+            self.engine = self.engine.route(route, methods);
+            return self;
+        }
         self.register_pattern(route);
         self.router = self.router.route(route, methods);
         self
@@ -158,6 +217,8 @@ impl App {
         self
     }
 
+    /// Host on a Tokio runtime built with `thread_stack_size(rustjx::SSR_STACK_SIZE)`.
+    /// Boa parses and renders the server bundle on that runtime's blocking pool.
     pub fn into_router(self, public_url: Url) -> Router {
         assert!(
             public_url_allowed(&public_url),
@@ -165,6 +226,7 @@ impl App {
         );
         let assets = self.assets;
         let site = Site(Arc::new(Settings {
+            client_assets: self.client_assets,
             revalidator: self.revalidator,
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(self.page_concurrency)),
@@ -176,86 +238,17 @@ impl App {
         }));
         let pages = self
             .router
-            .route(
-                "/_rustjx/revalidation",
-                get(events).layer(Extension(Arc::new(Semaphore::new(self.stream_limit)))),
-            )
-            .route(
-                "/assets/client.js",
-                get(move || async move {
-                    (
-                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-                        assets.client,
-                    )
-                }),
-            )
-            .route(
-                "/assets/style.css",
-                get(move || async move {
-                    (
-                        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-                        assets.styles,
-                    )
-                }),
-            )
             .fallback(|page: Page| async move { page.not_found().await })
-            .with_state(site);
-        self.redirects.fallback_service(pages)
+            .with_state(site.clone());
+        self.engine
+            .layer(Extension(Arc::new(Semaphore::new(self.stream_limit))))
+            .with_state(site)
+            .fallback_service(self.redirects.fallback_service(pages))
     }
-
-    pub fn serve(self, default_address: &str) -> io::Result<()> {
-        // Boa parses the application bundle on a blocking worker.
-        tokio::runtime::Builder::new_multi_thread()
-            .thread_stack_size(8 * 1024 * 1024)
-            .enable_all()
-            .build()?
-            .block_on(async {
-                let address =
-                    std::env::var("RUSTJX_ADDR").unwrap_or_else(|_| default_address.into());
-                let listener = tokio::net::TcpListener::bind(address).await?;
-                let local = listener.local_addr()?;
-                let origin = std::env::var("RUSTJX_PUBLIC_URL")
-                    .unwrap_or_else(|_| format!("http://{local}"));
-                let url = Url::parse(&origin).map_err(io::Error::other)?;
-                if !public_url_allowed(&url) {
-                    return Err(io::Error::other(
-                        "expected a credential-free HTTP(S) public URL",
-                    ));
-                }
-                let cache = self.revalidator();
-                let signal = shutdown_signal()?;
-                let app = self.into_router(url);
-                println!("RustJX http://{local}");
-                axum::serve(listener, app)
-                    .with_graceful_shutdown(async move {
-                        signal.await;
-                        cache.close_streams();
-                    })
-                    .await
-            })
-    }
-}
-
-#[cfg(unix)]
-fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    Ok(async move {
-        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
-    })
-}
-
-#[cfg(windows)]
-fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
-    let mut interrupt = tokio::signal::windows::ctrl_c()?;
-    let mut close = tokio::signal::windows::ctrl_break()?;
-    Ok(async move {
-        tokio::select! { _ = interrupt.recv() => {}, _ = close.recv() => {} }
-    })
 }
 
 struct Settings {
+    client_assets: ClientAssets,
     revalidator: Revalidator,
     initialized: Mutex<bool>,
     render_slots: Arc<Semaphore>,
@@ -270,6 +263,10 @@ struct Settings {
 pub struct Site(Arc<Settings>);
 
 impl Site {
+    pub(crate) fn client_assets(&self) -> &ClientAssets {
+        &self.0.client_assets
+    }
+
     pub fn revalidator(&self) -> Revalidator {
         self.0.revalidator.clone()
     }
@@ -306,10 +303,11 @@ impl FromRequestParts<Site> for Page {
             permit,
             cache_control: HeaderValue::from_static("private"),
             stamp: site.0.revalidator.stamp(parts.uri.path(), route),
-            wants_data: parts
-                .headers
-                .get(header::ACCEPT)
-                .is_some_and(|accept| accept.as_bytes() == PAGE_MEDIA_TYPE.as_bytes()),
+            wants_data: parts.headers.get(header::ACCEPT).is_some_and(|accept| {
+                accept
+                    .as_bytes()
+                    .eq_ignore_ascii_case(PAGE_MEDIA_TYPE.as_bytes())
+            }),
             site: site.clone(),
             client_cache: site.0.client_cache,
             route: route.into(),
@@ -429,8 +427,10 @@ impl Page {
                     *initialized = first.is_ok();
                     first
                 };
+                let script = &site.0.client_assets.script;
+                let stylesheet = &site.0.client_assets.stylesheet;
                 result.map(|page| (status, Html(format!(
-                        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{head}<link rel="stylesheet" href="/assets/style.css"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="/assets/client.js"></script></body></html>"#,
+                        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{head}<link rel="stylesheet" href="{stylesheet}"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="{script}"></script></body></html>"#,
                         page.html, page.props_json
                     ))).into_response()).map_err(server_error)
             };
@@ -472,6 +472,7 @@ mod tests {
 
     fn site() -> Site {
         Site(Arc::new(Settings {
+            client_assets: ClientAssets::new(ASSETS),
             revalidator: Revalidator::new(),
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(1)),
