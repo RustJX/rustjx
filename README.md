@@ -1,56 +1,107 @@
 # RustJX
 
-RustJX serves React applications from a native Rust server. Axum routes load data and set metadata in Rust. The embedded Boa engine renders the application's TSX components to HTML, and React hydrates the same component tree in the browser.
+RustJX renders React applications on a native Rust web server. A Rust handler loads the data and sets the HTTP response and page metadata. You write the page once in TSX. The embedded Boa JavaScript engine renders it to HTML, then React hydrates the same component in the browser.
 
-The engine includes file-based React page and layout discovery, dynamic route handlers, redirects, JSON endpoints and custom 404 pages. The client router supports shared layouts, link prefetching and an optional page cache. Rust handlers can invalidate cached pages after a write.
+RustJX supports dynamic routes, nested layouts, custom 404 pages, redirects and JSON endpoints. After hydration, internal links can prefetch page data and navigate between pages without a full reload.
 
-## Development
+## Run a first page
 
-The Rust crate lives in `src/`. The TSX build tool, browser router and page cache live in `react/`. Run the engine checks from the repository root.
+With stable Rust and Bun installed, clone this repository as `rustjx`. From its parent directory, create a sibling application.
 
 ```sh
-cargo fmt --all --check
-cargo test --locked
+cargo new hello-rustjx
+cd hello-rustjx
+cargo add rustjx --path ../rustjx
+bun add react@19 react-dom@19
+bun add --dev esbuild
+mkdir -p app
+touch app/style.css
 ```
 
-Use matching React 19 and React DOM 19 versions. The build snapshots both JavaScript bundles, the stylesheet and the route list together. Rebuild once when upgrading from a snapshot that predates embedded CSS. Rebuild the application bundles before compiling the Rust binary. The deployed Rust executable embeds the bundles and runs SSR without a Node.js service.
+Start the server in `src/main.rs`. The build discovers the application's pages from the `app/` directory.
 
-## Revalidation and deployment
+```rust
+fn main() -> std::io::Result<()> {
+    rustjx::app!().serve()
+}
+```
 
-HTML references JavaScript and CSS by their SHA-256 digests. The build writes the matching files to `dist/public/assets/`. For a rolling deployment, publish those files under `/assets/` on a shared static origin before switching traffic. Upload only the digest-named JS and CSS files. Build writers coordinate through SQLite filesystem locks in `.rustjx-stage` under `dist` and `dist/public/assets`. The assets directory can be a writable mount with a read-only parent. Keep files for earlier releases available for the lifetime of their documents. During the first upgrade from unversioned assets, keep requests from old documents pinned to their originating release until they expire. Each binary serves its embedded versions directly. Applications that bundle multiple releases can use `App::retain_assets` to serve additional versions on the same instance.
+Create `app/page.tsx` for the home page.
 
-RustJX serves its versioned assets, the compatibility URLs `/assets/client.js` and `/assets/style.css`, and `/_rustjx/revalidation` before application redirects. The compatibility and revalidation endpoints own GET and provide HEAD by default. Applications can register additional methods at those exact paths. Filenames beginning with `rustjx-v1-` directly under `/assets/` belong to the engine.
+```tsx
+export default function Home() {
+  return <h1>Welcome to RustJX</h1>;
+}
+```
 
-When listening on a wildcard IPv4 or IPv6 address, set `RUSTJX_PUBLIC_URL` to the externally visible HTTP(S) URL. RustJX uses it to resolve relative canonical and Open Graph URLs.
+From `hello-rustjx`, build the React bundles and start the server.
 
-Mark a page with `page.session_independent()` only when its props, metadata and access rules are identical for every session. Set its lifetime with `App::client_cache` or `Page::client_cache`. A visit to or from a session-sensitive page remounts the page and its layouts. Session-sensitive responses are fetched on each visit, including exact self-links. When the browser restores a frozen session-sensitive document, the router keeps it hidden until fresh data arrives.
+```sh
+bun ../rustjx/react/build.ts
+cargo run
+```
 
-Each document and navigation response carries a compatibility ID derived from the embedded bundles, CSS and application schema version. Change `App::schema_version` when a Rust-only change alters the page data contract. Tabs loading an incompatible response navigate to the document. For the first deployment of this protocol, pin tabs running older routers to their originating release until they reload.
+Open [localhost:3000](http://localhost:3000) to see the heading in the initial HTML. Rebuild the bundles when adding, moving or removing pages or loaders, or after editing TSX or CSS. Cargo embeds the bundles in the executable.
 
-Once the browser router starts, application code can call `window.RustJX?.clearPageCache(url)` to evict a URL, or omit the URL to clear the tab’s page cache. The API is optional during route module initialization.
+## Listen address
 
-The client reuses a response only while connected to its originating server instance and within both the Rust and HTTP freshness limits. Pages that vary on anything other than the fixed navigation `Accept` header require a fresh request. With multiple replicas, route a tab and its event stream to the same replica and deliver mutations to every replica.
+`rustjx::app!().serve()` listens on `127.0.0.1:3000` by default. To change either setting, create a TOML file named `.rustjx.config` next to `Cargo.toml`.
 
-Both HTML and page JSON default to `Cache-Control: private`. For a page that can be shared, use `page.cache_control(HeaderValue::from_static("public, max-age=60"))` with `axum::http::HeaderValue`. The RustJX client cache lifetime is configured separately.
+```toml
+[server]
+host = "127.0.0.1"
+port = 8080
+```
 
-The browser router uses Web Locks to reserve at most two event streams per origin across tabs. Tabs without a slot or Web Locks fetch pages directly. The server also limits simultaneous streams per instance to 256 by default. Set `App::stream_limit` to adjust the limit. A full server returns HTTP 503 to additional subscriptions. The router fetches fresh page data while disconnected.
+Rebuild the application bundles and the Rust binary after changing the file. At startup, `RUSTJX_ADDR` overrides the embedded address. For a wildcard bind such as `0.0.0.0`, also set `RUSTJX_PUBLIC_URL` to the application's public URL. Existing callers that pass an explicit address can use `serve_at(address)`.
 
-`App::page_concurrency` limits simultaneous requests that extract `Page`, from extraction through JSON serialization or HTML rendering. The default is the available CPU parallelism. Excess requests receive HTTP 503 immediately. Place `Page` before expensive request extractors to apply admission first. Both representations run application serializers on blocking workers. Each app also bounds outstanding render submissions to the same limit. Cancelling a queued request releases its page permit immediately.
+## Pages and server data
 
-Use `App::serve` for the process entry point. It handles SIGTERM and SIGINT on Unix and Ctrl+C and Ctrl+Break on Windows. Tokio retains process-wide Unix signal handling after this call returns. Synchronous hosts that continue running should use `App::serve_with_shutdown(address, future)` to own their shutdown trigger.
+| File | URL or purpose |
+| --- | --- |
+| `app/page.tsx` | `/` |
+| `app/blog/page.tsx` | `/blog` |
+| `app/blog/[slug]/page.tsx` | Article URLs such as `/blog/first-post` |
+| `app/blog/layout.tsx` | Shared layout for the blog and its articles |
+| `app/not-found.tsx` | Custom 404 page |
 
-Tokio applications can await `App::serve_async_with_shutdown(address, future)` or host `App::into_router` directly. Dropping the async serving future begins the same bounded shutdown. The server runs on its own thread and leaves the host’s blocking pool available. The synchronous methods return an embedding diagnostic if called within a Tokio runtime.
+By default, the React page receives a `params` object containing the decoded path parameters. For example, `app/blog/[slug]/page.tsx` can read `params.slug`.
 
-The built-in server stops accepting connections and closes revalidation streams on shutdown. The default drain deadline is 30 seconds. Set `App::shutdown_timeout` to change it. If the deadline expires, the server shuts down both directions of the remaining TCP connections and returns `io::ErrorKind::TimedOut`. An application handler already executing may continue until it yields.
+To supply your own props or metadata, add a sibling `page.rs` with a `load` handler. Here is `app/blog/[slug]/page.rs` for an application with `axum` 0.8 and `serde_json` as dependencies.
 
-When nesting the router, Axum’s original URI supplies the public mount prefix for scripts, stylesheets, revalidation and application redirects. Use the public prefix in application-authored links.
+```rust
+use axum::{extract::Path, response::Response};
+use rustjx::{Metadata, Page};
+use serde_json::json;
 
-When hosting `App::into_router`, build the host Tokio runtime with `thread_stack_size(rustjx::SSR_STACK_SIZE)` (8 MiB) for Boa on the blocking pool. The host owns the transport drain deadline. Obtain `app.revalidator()` before consuming the app. Call `revalidator.close_streams()` in the signal passed to Axum’s `with_graceful_shutdown`. Open streams then finish, and new subscriptions receive HTTP 204 during shutdown.
+pub(super) async fn load(page: Page, Path(slug): Path<String>) -> Response {
+    let title = format!("Article: {slug}");
+    page.render(json!({ "slug": slug }), Metadata::title(title)).await
+}
+```
+
+The article component now receives a `slug` prop. The same handler serves the initial HTML request and client navigation. Applications that register handlers explicitly can continue to use `App::new` and `.page(...)`.
+
+## Page languages
+
+The server uses English (`en`) by default. To change it or support more languages, create an optional `.rustjx.config` next to the application's `Cargo.toml`.
+
+```toml
+[i18n]
+default_locale = "en"
+supported_locales = ["tr", "pt-BR"]
+```
+
+The build reads this TOML file and embeds the settings in the Rust application. After editing it, rerun the React build and rebuild the binary. The deployed binary can run on its own. Existing apps can still pass a default language to `rustjx::app!("tr")` or replace the configured list with `.supported_locales(...)`.
+
+With `app/[locale]/blog/page.tsx`, `/tr/blog` renders with `<html lang="tr">`. The default `en` is always supported. Unprefixed pages use the default. Locale segments match the configured spelling, including regional tags such as `pt-BR`.
+
+A page component can use `params.locale` to select its content. A Rust loader can use `page.locale()` and pass translated data as props. An unsupported tag such as `fr` renders the custom 404 in the default language before the loader runs. If a loader calls `page.not_found()` for a supported locale, the 404 keeps that locale. Client navigation updates the document language on each completed visit.
 
 ## Contributing
 
-For local setup, bug reports and pull requests, see the [contribution guide](CONTRIBUTING.md). For sensitive reports, follow the [security policy](SECURITY.md).
+See the [contribution guide](CONTRIBUTING.md) for engine setup, tests and pull requests. Report security issues through the [security policy](SECURITY.md).
 
 ## License
 
-RustJX is distributed under the [MIT License](LICENSE).
+[MIT](LICENSE)

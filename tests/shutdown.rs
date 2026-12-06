@@ -55,7 +55,7 @@ fn serve_drains_on_sigterm() {
         };
         App::new("en", assets)
             .api("/echo", post(|body: String| async move { body }))
-            .serve("127.0.0.1:0")
+            .serve()
             .unwrap();
         return;
     }

@@ -1,12 +1,12 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
 
 use axum::{
     Extension, Router,
-    extract::FromRequestParts,
+    extract::{FromRequestParts, Request, State},
     handler::Handler,
     http::{HeaderValue, StatusCode, header, request::Parts},
     response::{Html, IntoResponse, Response},
@@ -33,10 +33,20 @@ pub struct Assets {
     pub pages: &'static [&'static str],
 }
 
-/// Embed the output of the React build for the calling application.
+/// Embed the React build for an application with explicitly registered handlers.
 #[macro_export]
 macro_rules! assets {
     () => {{
+        // Earlier build snapshots contain only the asset tuple.
+        #[allow(unused_macros)]
+        macro_rules! __rustjx_snapshot {
+            ($assets:expr, $routes:expr, $default:expr, $supported:expr) => {
+                $assets
+            };
+            ($assets:expr, $routes:expr) => {
+                $assets
+            };
+        }
         let (server, client, styles, pages) =
             include!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/assets.rs"));
         $crate::Assets {
@@ -48,10 +58,40 @@ macro_rules! assets {
     }};
 }
 
+/// Create an application with GET routes discovered from app/**/page.tsx.
+/// A sibling page.rs can define a load handler for its page.
+#[macro_export]
+macro_rules! app {
+    () => { $crate::app!(@build None) };
+    ($lang:expr) => { $crate::app!(@build Some($lang)) };
+    (@build $override:expr) => {{
+        macro_rules! __rustjx_snapshot {
+            ($assets:expr, $routes:expr) => {
+                __rustjx_snapshot!($assets, $routes, "en", &[])
+            };
+            ($assets:expr, $routes:expr, $default:expr, $supported:expr) => {{
+                let (server, client, styles, pages) = $assets;
+                let register: fn($crate::App) -> $crate::App = $routes;
+                let supported: &[&str] = $supported;
+                let lang: Option<&str> = $override;
+                let app = $crate::App::new(lang.unwrap_or($default), $crate::Assets {
+                    server, client, styles, pages
+                });
+                register(app.supported_locales(supported))
+            }};
+        }
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/assets.rs"))
+    }};
+}
+
 #[derive(Clone)]
 struct PageRoute(String);
 
+#[derive(Clone)]
+struct PageLocale(String);
+
 pub struct App {
+    pub(crate) default_address: &'static str,
     schema_version: String,
     engine: Router<Site>,
     client_assets: ClientAssets,
@@ -63,6 +103,7 @@ pub struct App {
     router: Router<Site>,
     patterns: BTreeMap<String, String>,
     lang: String,
+    supported_locales: BTreeSet<String>,
     assets: Assets,
     metadata: BTreeMap<String, Metadata>,
     client_cache: Duration,
@@ -71,6 +112,7 @@ pub struct App {
 impl App {
     pub fn new(lang: &str, assets: Assets) -> Self {
         Self {
+            default_address: "127.0.0.1:3000",
             schema_version: String::new(),
             engine: Router::new()
                 .route(assets::EVENTS, get(events))
@@ -108,10 +150,27 @@ impl App {
             revalidator: Revalidator::new(),
             redirects: Router::new(),
             lang: lang.into(),
+            supported_locales: BTreeSet::new(),
             assets,
             metadata: BTreeMap::new(),
             client_cache: Duration::ZERO,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_build_address(mut self, address: &'static str) -> Self {
+        self.default_address = address;
+        self
+    }
+
+    /// Set the language tags accepted by a [locale] page segment.
+    /// The default language passed to the constructor is always supported.
+    pub fn supported_locales(mut self, locales: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.supported_locales = locales
+            .into_iter()
+            .map(|tag| tag.as_ref().to_owned())
+            .collect();
+        self
     }
 
     /// Obtain the same handle that request handlers can extract.
@@ -178,6 +237,13 @@ impl App {
         );
     }
 
+    #[doc(hidden)]
+    pub fn file_page(self, route: &str) -> Self {
+        self.page(route, |page: Page, axum::extract::Path(params): axum::extract::Path<BTreeMap<String, String>>| async move {
+            page.render(serde_json::json!({ "params": params }), Metadata::default()).await
+        })
+    }
+
     pub fn page<H, T>(mut self, route: &str, handler: H) -> Self
     where
         H: Handler<T, Site>,
@@ -193,10 +259,41 @@ impl App {
             "missing React page for {route}"
         );
         self.register_pattern(route);
-        self.router = self.router.route(
-            route,
-            get(handler).layer(Extension(PageRoute(route.into()))),
-        );
+        let page = if let Some(index) = route.split('/').position(|part| part == "{locale}") {
+            get(move |State(site): State<Site>, mut request: Request| {
+                let handler = handler.clone();
+                async move {
+                    // Axum strips the parent prefix when this router is mounted.
+                    let segment = request
+                        .uri()
+                        .path()
+                        .split('/')
+                        .nth(index)
+                        .unwrap_or_default();
+                    let locale = percent_encoding::percent_decode_str(segment)
+                        .decode_utf8()
+                        .ok();
+                    if let Some(tag) = locale.filter(|tag| {
+                        tag.as_ref() == site.0.lang
+                            || site.0.supported_locales.contains(tag.as_ref())
+                    }) {
+                        let locale = PageLocale(tag.into_owned());
+                        request.extensions_mut().insert(locale);
+                        return handler.call(request, site).await;
+                    }
+                    let (mut parts, _) = request.into_parts();
+                    match Page::from_request_parts(&mut parts, &site).await {
+                        Ok(page) => page.not_found().await,
+                        Err(status) => status.into_response(),
+                    }
+                }
+            })
+        } else {
+            get(handler)
+        };
+        self.router = self
+            .router
+            .route(route, page.layer(Extension(PageRoute(route.into()))));
         self
     }
 
@@ -238,7 +335,11 @@ impl App {
         );
         let assets = self.assets;
         let site = Site(Arc::new(Settings {
-            build_id: assets.compatibility_id(&self.schema_version),
+            build_id: assets.compatibility_id(
+                &self.schema_version,
+                &self.lang,
+                self.supported_locales.iter().map(String::as_str),
+            ),
             client_assets: self.client_assets,
             revalidator: self.revalidator,
             initialized: Mutex::new(false),
@@ -247,6 +348,7 @@ impl App {
             assets,
             public_url,
             lang: self.lang,
+            supported_locales: self.supported_locales,
             metadata: self.metadata,
             client_cache: self.client_cache,
         }));
@@ -271,6 +373,7 @@ struct Settings {
     assets: Assets,
     public_url: Url,
     lang: String,
+    supported_locales: BTreeSet<String>,
     metadata: BTreeMap<String, Metadata>,
     client_cache: Duration,
 }
@@ -292,6 +395,7 @@ const PAGE_MEDIA_TYPE: &str = "application/vnd.rustjx.page+json";
 
 /// Extract in an Axum page handler alongside Path, Query or other extractors.
 pub struct Page {
+    locale: String,
     mount: String,
     session_independent: bool,
     permit: OwnedSemaphorePermit,
@@ -318,6 +422,11 @@ impl FromRequestParts<Site> for Page {
             .map(|r| r.0.as_str())
             .unwrap_or("/");
         Ok(Self {
+            locale: parts
+                .extensions
+                .get::<PageLocale>()
+                .map_or(&site.0.lang, |locale| &locale.0)
+                .clone(),
             mount: crate::mount_path(parts.extensions.get(), &parts.uri).to_owned(),
             session_independent: false,
             permit,
@@ -336,6 +445,11 @@ impl FromRequestParts<Site> for Page {
 }
 
 impl Page {
+    /// The language selected for this request, including the default on unprefixed pages.
+    pub fn locale(&self) -> &str {
+        &self.locale
+    }
+
     /// Declare that this entire representation is the same across sessions.
     /// A positive client cache lifetime can then enable reuse by URL.
     pub fn session_independent(mut self) -> Self {
@@ -397,10 +511,11 @@ impl Page {
             resolved.canonical = None;
         }
         let head = resolved.head(&settings.public_url);
-        let lang = escape(&settings.lang);
+        let lang = escape(&self.locale);
         let bundle = settings.assets.server;
         #[derive(Serialize)]
         struct Input<T> {
+            lang: String,
             #[serde(rename = "buildId")]
             build_id: String,
             mount: String,
@@ -414,6 +529,7 @@ impl Page {
         }
         let mount = escape(&self.mount);
         let input = Input {
+            lang: self.locale,
             build_id: settings.build_id.clone(),
             mount: self.mount,
             session_independent: self.session_independent,
@@ -530,7 +646,7 @@ mod tests {
 
     fn site() -> Site {
         Site(Arc::new(Settings {
-            build_id: ASSETS.compatibility_id(""),
+            build_id: ASSETS.compatibility_id("", "en", []),
             client_assets: ClientAssets::new(ASSETS),
             revalidator: Revalidator::new(),
             initialized: Mutex::new(false),
@@ -539,6 +655,7 @@ mod tests {
             assets: ASSETS,
             public_url: Url::parse("https://example.test").unwrap(),
             lang: "en".into(),
+            supported_locales: BTreeSet::new(),
             metadata: BTreeMap::new(),
             client_cache: Duration::ZERO,
         }))
@@ -546,6 +663,7 @@ mod tests {
 
     fn page(site: &Site) -> Page {
         Page {
+            locale: site.0.lang.clone(),
             mount: String::new(),
             session_independent: false,
             permit: site.0.render_slots.clone().try_acquire_owned().unwrap(),

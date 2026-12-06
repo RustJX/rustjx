@@ -222,3 +222,134 @@ async fn single_threaded_host_receives_an_embedding_diagnostic() {
         .unwrap_err();
     assert!(error.to_string().contains("into_router"));
 }
+
+#[tokio::test]
+async fn file_pages_use_the_same_route_and_props_for_html_and_navigation() {
+    let assets = Assets {
+        server: "globalThis.rustjxRender = page => page.view === '#not-found' ? 'missing' : JSON.stringify(page.props.params)",
+        pages: &["/", "/blog/{slug}"],
+        ..OLD
+    };
+    let router = App::new("en", assets)
+        .file_page("/")
+        .file_page("/blog/{slug}")
+        .into_router(Url::parse("https://example.test/").unwrap());
+    for (url, route, params) in [
+        ("/", "/", serde_json::json!({})),
+        (
+            "/blog/hello%20world?preview=1",
+            "/blog/{slug}",
+            serde_json::json!({"slug": "hello world"}),
+        ),
+    ] {
+        let html = fetch(&router, url, "GET").await;
+        assert_eq!(html.status(), StatusCode::OK);
+        assert!(
+            text(html)
+                .await
+                .contains(&format!("<div id=\"root\">{params}</div>"))
+        );
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(url)
+                    .header(header::ACCEPT, "application/vnd.rustjx.page+json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page: serde_json::Value = serde_json::from_str(&text(response).await).unwrap();
+        assert_eq!(page["view"], route);
+        assert_eq!(page["props"]["params"], params);
+    }
+    assert_eq!(
+        fetch(&router, "/missing", "GET").await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn localized_pages_validate_before_loading_and_share_their_document_language() {
+    use serde_json::Value;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let assets = Assets {
+        server: "globalThis.rustjxRender = p => p.view",
+        pages: &["/", "/{locale}/about", "/library/{locale}/{slug}"],
+        ..OLD
+    };
+    let loads = Arc::new(AtomicUsize::new(0));
+    let calls = loads.clone();
+    let pages = App::new("en", assets)
+        .file_page("/")
+        .file_page("/{locale}/about")
+        .page(
+            "/library/{locale}/{slug}",
+            move |page: Page,
+                  axum::extract::Path(params): axum::extract::Path<
+                std::collections::BTreeMap<String, String>,
+            >| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if params["slug"] == "missing" {
+                        return page.not_found().await;
+                    }
+                    let language = page.locale().to_owned();
+                    page.render(language, Metadata::default()).await
+                }
+            },
+        )
+        .supported_locales(["tr", "pt-BR"])
+        .into_router(Url::parse("https://example.test/").unwrap());
+    let router = Router::new().nest("/site", pages);
+    for (url, lang, status, view) in [
+        ("/site", "en", 200, "/"),
+        ("/site/en/about", "en", 200, "/{locale}/about"),
+        ("/site/tr/about", "tr", 200, "/{locale}/about"),
+        ("/site/fr/about", "en", 404, "#not-found"),
+        (
+            "/site/library/pt-BR/book",
+            "pt-BR",
+            200,
+            "/library/{locale}/{slug}",
+        ),
+        ("/site/library/%74r/missing", "tr", 404, "#not-found"),
+        ("/site/library/fr/book", "en", 404, "#not-found"),
+    ] {
+        let html = fetch(&router, url, "GET").await;
+        assert_eq!(html.status().as_u16(), status, "{url}");
+        assert!(
+            text(html)
+                .await
+                .contains(&format!("<html lang=\"{lang}\">"))
+        );
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(url)
+                    .header(header::ACCEPT, "application/vnd.rustjx.page+json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status().as_u16(), status);
+        let page: Value = serde_json::from_str(&text(res).await).unwrap();
+        assert_eq!(page["lang"], lang);
+        assert_eq!(page["view"], view);
+        if view == "/{locale}/about" {
+            assert_eq!(page["props"]["params"]["locale"], lang);
+        }
+        if view == "/library/{locale}/{slug}" {
+            assert_eq!(page["props"], lang);
+        }
+    }
+    assert_eq!(loads.load(Ordering::SeqCst), 4);
+}

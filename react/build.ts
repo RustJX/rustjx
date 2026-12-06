@@ -1,10 +1,12 @@
 // Run from the application's directory. Both targets compile the same route tree.
+import { readConfig } from "./config";
 import { discoverViews } from "./routes";
 import { createRequire } from "node:module";
 import { readFile } from "node:fs/promises";
 import { publishBuild } from "./publish";
-import { dirname, join, resolve, sep } from "node:path";
+import { dirname, join, posix, resolve, sep } from "node:path";
 
+const config = await readConfig(".");
 const requireApp = createRequire(resolve("package.json"));
 const { build } = requireApp("esbuild");
 const reactDom = dirname(requireApp.resolve("react-dom/package.json"));
@@ -14,6 +16,8 @@ if (!reactVersion.startsWith("19.") || domVersion !== reactVersion) {
   throw new Error(`RustJX requires matching React 19 and React DOM 19 versions (found ${reactVersion} and ${domVersion}).`);
 }
 const files = new Bun.Glob("**/*.tsx").scanSync({ cwd: "app" });
+const loaders = new Set(Array.from(new Bun.Glob("**/page.rs").scanSync({ cwd: "app" }), file => file.split(sep).join("/")));
+const registrations: string[] = [];
 const components = new Map<string, string>();
 function component(file: string) {
   if (!components.has(file)) components.set(file, "Component" + components.size);
@@ -22,7 +26,14 @@ function component(file: string) {
 const pages: string[] = [];
 const views: string[] = [];
 for (const { route, file, layouts } of discoverViews(files, sep)) {
-  if (route !== "#not-found") pages.push(route);
+  if (file && route !== "#not-found") {
+    pages.push(route);
+    const loader = posix.join(posix.dirname(file), "page.rs");
+    const path = rustString(route);
+    registrations.push(loaders.has(loader)
+      ? `let app = { #[path = ${rustString("../app/" + loader)}] mod loader; app.page(${path}, loader::load) };`
+      : `let app = app.file_page(${path});`);
+  }
   let tree = file ? `createElement(${component(file)}, { ...props, key: pageKey })` : 'createElement("h1", null, "404")';
   for (const layout of layouts) tree = `createElement(${component(layout)}, null, ${tree})`;
   views.push(`case ${JSON.stringify(route)}: return ${tree};`);
@@ -94,5 +105,7 @@ const [server, client] = await Promise.all([bundle("server"), bundle("client")])
 // Publish these immutable files to a shared asset origin before a rolling deployment.
 const styles = await readFile("app/style.css", "utf8");
 // Cargo reads one immutable snapshot even if two builds publish concurrently.
-const snapshot = `(${rustString(server)},${rustString(client)},${rustString(styles)},&[${pages.map(rustString).join(",")}])\n`;
+const assets = `(${rustString(server)},${rustString(client)},${rustString(styles)},&[${pages.map(rustString).join(",")}])`;
+const locales = config.supportedLocales.map(rustString).join(",");
+const snapshot = `__rustjx_snapshot!(${assets}, |app| {\nlet app = app.with_build_address(${rustString(config.address)});\n${registrations.join("\n")}\napp\n}, ${rustString(config.defaultLocale)}, &[${locales}])\n`;
 await publishBuild(client, styles, snapshot);

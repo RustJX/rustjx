@@ -18,7 +18,7 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
   const fallbacks: string[][] = [];
   const pushes: string[] = [];
   const renders: unknown[] = [];
-  const requests: { href: string; init: RequestInit; reject: () => void; finish: (ttl?: number, policy?: string, status?: number, headers?: Record<string, string>, epoch?: string, revision?: string, independent?: boolean, buildId?: string) => void }[] = [];
+  const requests: { href: string; init: RequestInit; reject: () => void; finish: (ttl?: number, policy?: string, status?: number, headers?: Record<string, string>, epoch?: string, revision?: string, independent?: boolean, buildId?: string, lang?: string) => void }[] = [];
   const listeners = new Map<string, Function>();
   const timers = new Map<number, Function>();
   const props = { textContent: "" };
@@ -47,10 +47,10 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
     fetch(href: string, init: RequestInit) {
       return new Promise((resolve, reject) => {
         const version = requests.length + 1;
-        requests.push({ href, init, reject: () => reject(new TypeError("fetch failed")), finish(ttl = 300, policy = "", status = 200, headers = {}, epoch = "replicaA", revision = "0", independent = true, buildId = "release-a") {
+        requests.push({ href, init, reject: () => reject(new TypeError("fetch failed")), finish(ttl = 300, policy = "", status = 200, headers = {}, epoch = "replicaA", revision = "0", independent = true, buildId = "release-a", lang = "en") {
           resolve({ ok: status === 200, status, url: href,
             headers: new Headers({ "Content-Type": "application/vnd.rustjx.page+json", "Cache-Control": policy, ...headers }),
-            json: async () => ({ buildId, sessionIndependent: independent, view: "post", props: { version, text: "<<example" }, head: "", cacheSeconds: ttl, revalidation: { cursor: epoch + "-" + revision, keys: [] } }),
+            json: async () => ({ lang, buildId, sessionIndependent: independent, view: "post", props: { version, text: "<<example" }, head: "", cacheSeconds: ttl, revalidation: { cursor: epoch + "-" + revision, keys: [] } }),
           });
         } });
       });
@@ -58,13 +58,14 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
   };
   let nextTimer = 0;
   const document = {
+    documentElement: { lang: "en" },
     addEventListener: listen, querySelector: () => null,
     createElement: () => ({ content: {} }), getElementById: () => props,
     head: { querySelectorAll: () => [], append() {} },
   };
   restoreGlobals.push(mockGlobal("window", window));
   restoreGlobals.push(mockGlobal("document", document));
-  startNavigation({ buildId: "release-a", sessionIndependent, view: "initial", props: {}, cacheSeconds: initialLifetime, revalidation: { keys: [], cursor: "replicaA-0" } },
+  startNavigation({ lang: "en", buildId: "release-a", sessionIndependent, view: "initial", props: {}, cacheSeconds: initialLifetime, revalidation: { keys: [], cursor: "replicaA-0" } },
     page => renders.push(page.props));
   const ready = () => streams.at(-1)!.onmessage!({ data: "ready", lastEventId: "replicaA-1" });
   if (initialLifetime) ready();
@@ -585,4 +586,25 @@ test("only announced UTC leap seconds round down to the preceding second", () =>
   for (const date of ["Sat, 31 Dec 2016 12:00:60 GMT", "Sat, 31 Dec 2022 23:59:60 GMT"]) {
     expect(httpDate(date, now)).toBeNaN();
   }
+});
+
+test("the selected page updates html lang on click, cache traversal and 404", async () => {
+  const tab = browser();
+  tab.hover("/tr/about");
+  tab.requests[0].finish(300, "", 200, {}, "replicaA", "1", true, "release-a", "tr");
+  await settle();
+  expect(document.documentElement.lang).toBe("en");
+  tab.click("/tr/about");
+  await settle();
+  expect(document.documentElement.lang).toBe("tr");
+  tab.click("/fr/about");
+  tab.requests[1].finish(0, "", 404, {}, "replicaA", "1", false, "release-a", "en");
+  await settle();
+  expect(document.documentElement.lang).toBe("en");
+  tab.location.pathname = "/tr/about";
+  tab.listeners.get("popstate")!();
+  await settle();
+  expect(document.documentElement.lang).toBe("tr");
+  expect(tab.requests.length).toBe(2);
+  expect(tab.fallbacks).toEqual([]);
 });

@@ -20,9 +20,26 @@ pub(crate) fn versioned_path(path: &str) -> bool {
 }
 
 impl Assets {
-    pub(crate) fn compatibility_id(self, schema_version: &str) -> String {
+    pub(crate) fn compatibility_id<'a>(
+        self,
+        schema_version: &'a str,
+        default_locale: &'a str,
+        supported_locales: impl IntoIterator<Item = &'a str>,
+    ) -> String {
         let mut hash = Sha256::new();
-        for part in [self.server, self.client, self.styles, schema_version] {
+        for part in [
+            self.server,
+            self.client,
+            self.styles,
+            schema_version,
+            default_locale,
+        ]
+        .into_iter()
+        .chain(
+            supported_locales
+                .into_iter()
+                .filter(|tag| *tag != default_locale),
+        ) {
             hash.update((part.len() as u64).to_be_bytes());
             hash.update(part.as_bytes());
         }

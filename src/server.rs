@@ -10,7 +10,13 @@ pub const SSR_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 impl App {
     /// Process-lifetime entry point. Tokio installs process-wide signal handlers on Unix.
-    pub fn serve(self, default_address: &str) -> io::Result<()> {
+    pub fn serve(self) -> io::Result<()> {
+        let address = self.default_address;
+        self.serve_at(address)
+    }
+
+    /// Use an explicit listen address. RUSTJX_ADDR takes precedence at startup.
+    pub fn serve_at(self, default_address: &str) -> io::Result<()> {
         self.run(async {
             let (listener, url) = bind_configured(default_address).await?;
             Ok(Some((listener, url, shutdown_signal()?)))

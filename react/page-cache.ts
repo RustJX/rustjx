@@ -1,5 +1,5 @@
 export type PageStamp = { cursor: string; keys: string[] };
-export type PageData = { buildId: string; mount?: string; sessionIndependent?: boolean; view: string; props: unknown; head: string; cacheSeconds?: number; revalidation?: PageStamp };
+export type PageData = { lang: string; buildId: string; mount?: string; sessionIndependent?: boolean; view: string; props: unknown; head: string; cacheSeconds?: number; revalidation?: PageStamp };
 export type LoadedPage = { page: PageData; href: string; expiresAt: number; noStore: boolean };
 
 const entries = new Map<string, LoadedPage>();

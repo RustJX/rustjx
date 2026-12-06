@@ -41,7 +41,7 @@ async function loadPage(url: URL, signal: AbortSignal, buildId: string, mount: s
     httpLifetime = httpDate(headers.get("expires"), received) - (Number.isFinite(date) ? date : received) - currentAge;
   }
   const page: PageData = await response.json();
-  if (!buildId || page.buildId !== buildId || (page.mount ?? "") !== mount) throw new Error("Document navigation required");
+  if (typeof page.lang !== "string" || !buildId || page.buildId !== buildId || (page.mount ?? "") !== mount) throw new Error("Document navigation required");
   const lifetime = page.sessionIndependent === true ? Math.min((page.cacheSeconds ?? 0) * 1000, httpLifetime) : 0;
   const expiresAt = response.ok && lifetime > 0 ? received + lifetime : 0;
   return { page, href: finalUrl.href, expiresAt, noStore };
@@ -300,6 +300,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       else forgetPage(displayed);
       const offset = restoring && frozenScroll?.href === target.href ? frozenScroll.offset : restoration?.offset();
       frozenScroll = undefined;
+      document.documentElement.lang = page.lang;
       render(page, target.pathname);
       independent = page.sessionIndependent === true;
       reveal?.();
@@ -310,7 +311,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       document.head.querySelectorAll("[data-rustjx-head]").forEach(node => node.remove());
       document.head.append(template.content);
       document.getElementById("props")!.textContent =
-        JSON.stringify({ view: page.view, props: page.props }).replace(/</g, "\\u003c");
+        JSON.stringify({ lang: page.lang, view: page.view, props: page.props }).replace(/</g, "\\u003c");
 
       restoration?.release();
       if (offset && window.history.scrollRestoration !== "manual") window.scrollTo(...offset);
