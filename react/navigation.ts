@@ -1,4 +1,6 @@
 /// <reference path="./client.d.ts" />
+import { cacheDirectives, httpDate } from "./http-cache";
+import { shareRead } from "./shared-read";
 import { scrollHistory } from "./scroll";
 import { withStreamSlot } from "./stream-slot";
 import {
@@ -20,12 +22,12 @@ async function loadPage(url: URL, signal: AbortSignal, buildId: string, mount: s
   const finalUrl = new URL(response.url);
   const received = Date.now();
   const headers = response.headers;
-  const directives = (headers.get("cache-control") ?? "").toLowerCase().split(",").map(value => value.trim());
+  const directives = cacheDirectives(headers.get("cache-control") ?? "");
   const vary = (headers.get("vary") ?? "").toLowerCase().split(",").map(field => field.trim());
   const noStore = vary.some(field => field !== "" && field !== "accept")
     || directives.some(value => /^(no-cache|no-store)(?:\s*=|$)/.test(value));
   const maxAges = directives.filter(value => /^max-age(?:\s*=|$)/.test(value));
-  const date = Date.parse(headers.get("date") ?? "");
+  const date = httpDate(headers.get("date"), received);
   const age = Number(headers.get("age") ?? 0) * 1000;
   const elapsed = Math.max(0, received - requestTime);
   const currentAge = Math.max(Number.isFinite(date) ? received - date : 0, age + elapsed);
@@ -36,7 +38,7 @@ async function loadPage(url: URL, signal: AbortSignal, buildId: string, mount: s
       return seconds ? Number(seconds[1] ?? seconds[2]) * 1000 : 0;
     })) - currentAge;
   } else if (headers.has("expires")) {
-    httpLifetime = Date.parse(headers.get("expires")!) - (Number.isFinite(date) ? date : received) - currentAge;
+    httpLifetime = httpDate(headers.get("expires"), received) - (Number.isFinite(date) ? date : received) - currentAge;
   }
   const page: PageData = await response.json();
   if (!buildId || page.buildId !== buildId || (page.mount ?? "") !== mount) throw new Error("Document navigation required");
@@ -58,6 +60,7 @@ function localLink(event: Event, mount: string) {
 export function startNavigation(initial: Omit<PageData, "head">, render: (page: PageData, path: string) => void) {
   const mount = initial.mount ?? "";
   let independent = initial.sessionIndependent === true;
+  let frozenScroll: { href: string; offset: [number, number] } | undefined;
   let reveal: (() => void) | undefined;
   let connected = false;
   let displayed = window.location.pathname + window.location.search;
@@ -94,7 +97,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
   type Read = ReturnType<typeof read>;
   type Visit = { controller: AbortController; key: string; read?: Read };
   let pending: Visit | undefined;
-  const active = new Map<string, { read: Read; controller: AbortController }>();
+  const active = new Map<string, { read: Read; controller: AbortController; wait: (signal: AbortSignal) => Promise<LoadedPage> }>();
   const prepared = new Map<string, { result: LoadedPage; timer: number }>();
 
   function discard(key: string) {
@@ -186,6 +189,9 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
     if (event?.persisted && !independent && !reveal) {
       // The snapshot may be painted before pageshow. Keep session data hidden
       // until a response from the current session replaces the frozen document.
+      if (displayed === window.location.pathname + window.location.search && window.history.scrollRestoration !== "manual") {
+        frozenScroll = { href: window.location.href, offset: [window.scrollX, window.scrollY] };
+      }
       const style = document.documentElement.style;
       const display = style.getPropertyValue("display");
       const priority = style.getPropertyPriority("display");
@@ -225,7 +231,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
     if (active.size >= 4) return;
     const controller = new AbortController();
     const speculative = read(url, controller.signal);
-    active.set(key, { read: speculative, controller });
+    active.set(key, { read: speculative, controller, wait: shareRead(speculative.loading) });
     void speculative.loading.then(result => {
       const remaining = result.expiresAt - Date.now();
       if (!sameDomain(result) || controller.signal.aborted || speculative.stale() || result.noStore || remaining <= 0) return;
@@ -258,7 +264,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
         visitRequest.read = current;
         let result: LoadedPage;
         try {
-          result = await current.loading;
+          result = await (speculative ? speculative.wait(request.signal) : current.loading);
         } catch (error) {
           if (request.signal.aborted) return;
           if (!speculative) throw error;
@@ -292,7 +298,8 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       if (page.cacheSeconds) subscribe();
       if (sameDomain(loaded)) rememberPage(displayed, loaded);
       else forgetPage(displayed);
-      const offset = restoration?.offset();
+      const offset = restoring && frozenScroll?.href === target.href ? frozenScroll.offset : restoration?.offset();
+      frozenScroll = undefined;
       render(page, target.pathname);
       independent = page.sessionIndependent === true;
       reveal?.();
@@ -363,6 +370,8 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
   });
 
   window.addEventListener("popstate", () => {
+    // A traversal can select a different legacy entry even at the same URL.
+    frozenScroll = undefined;
     if (!reveal && displayed === selectedPath) scroll.saveOutgoing();
     scroll.select();
     selectedPath = window.location.pathname + window.location.search;

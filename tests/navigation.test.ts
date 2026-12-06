@@ -1,4 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { httpDate } from "../react/http-cache";
 import { startNavigation } from "../react/navigation";
 import { forgetPage } from "../react/page-cache";
 
@@ -8,7 +9,7 @@ const restoreGlobals: (() => void)[] = [];
 
 // The transport, clock and events are controlled separately so a click can
 // adopt a read before its headers arrive.
-function browser(initialLifetime = 300, initialState: unknown = null, withNavigation = true) {
+function browser(initialLifetime = 300, initialState: unknown = null, withNavigation = true, sessionIndependent = true) {
   const location = Object.assign(new URL("https://example.test/start"), {
     assign: (url: string) => fallbacks.push(["assign", url]),
     reload: () => fallbacks.push(["reload", location.href]),
@@ -63,7 +64,7 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
   };
   restoreGlobals.push(mockGlobal("window", window));
   restoreGlobals.push(mockGlobal("document", document));
-  startNavigation({ buildId: "release-a", sessionIndependent: true, view: "initial", props: {}, cacheSeconds: initialLifetime, revalidation: { keys: [], cursor: "replicaA-0" } },
+  startNavigation({ buildId: "release-a", sessionIndependent, view: "initial", props: {}, cacheSeconds: initialLifetime, revalidation: { keys: [], cursor: "replicaA-0" } },
     page => renders.push(page.props));
   const ready = () => streams.at(-1)!.onmessage!({ data: "ready", lastEventId: "replicaA-1" });
   if (initialLifetime) ready();
@@ -206,6 +207,9 @@ test("self-link refreshes a positive lifetime only after expiry", async () => {
 for (const [policy, headers, epoch] of [
   ["", { Vary: "Cookie" }, "replicaA"],
   ["", { Vary: "*" }, "replicaA"],
+  ['feature="one, max-age=300, two"', { Expires: "Thu, 01 Jan 1970 00:00:00 GMT" }, "replicaA"],
+  [String.raw`feature="one\", max-age=300, two"`, { Expires: "Thu, 01 Jan 1970 00:00:00 GMT" }, "replicaA"],
+  ["", { Expires: "2099-12-31T23:59:59Z" }, "replicaA"],
   ["max-age=0", {}, "replicaA"],
   ["max-age=10", { Age: "10" }, "replicaA"],
   ["", { Vary: "Accept" }, "replicaB"],
@@ -533,4 +537,42 @@ test("direct traversal saves the outgoing application entry after a same-URL pus
   await traverse("/short", "short");
   await traverse("/start", "initial");
   expect(tab.window.scrollY).toBe(210);
+});
+
+for (const manual of [true, false]) test("legacy private BFCache preserves its entry scroll, manual=" + manual, async () => {
+  const tab = browser(0, { app: true }, false, false);
+  Object.assign(tab.window.history, { scrollRestoration: manual ? "manual" : "auto" });
+  Object.assign(document, { documentElement: { style: {
+    getPropertyValue: () => "", getPropertyPriority: () => "",
+    setProperty() {},
+  } } });
+  tab.window.scrollY = 620;
+  tab.listeners.get("pagehide")!({ persisted: true });
+  tab.window.scrollY = 0; // Simulate a browser that has not restored the offset yet.
+  tab.listeners.get("pageshow")!({ persisted: true });
+  tab.requests[0].finish(0);
+  await settle();
+  expect(tab.window.scrollY).toBe(manual ? 0 : 620);
+  expect(tab.window.history.state).toEqual({ app: true });
+});
+
+test("valid HTTP Expires allows a fresh prefetch to serve a click", async () => {
+  const tab = browser();
+  tab.hover("/future");
+  tab.requests[0].finish(300, 'feature="max-age=0, later"', 200, { Expires: new Date(Date.now() + 60_000).toUTCString() });
+  await settle();
+  tab.click("/future");
+  await settle();
+  expect(tab.requests.length).toBe(1);
+  expect(tab.renders.length).toBe(1);
+});
+
+test("HTTP dates use the wire calendar, UTC and the rolling two-digit year", () => {
+  const now = Date.UTC(2026, 11, 6);
+  for (const date of ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994"]) {
+    expect(httpDate(date, now)).toBe(Date.UTC(1994, 10, 6, 8, 49, 37));
+  }
+  for (const date of ["2099-01-01", "Sun, 31 Feb 2099 00:00:00 GMT", "Mon, 06 Nov 1994 08:49:37 GMT"]) {
+    expect(httpDate(date, now)).toBeNaN();
+  }
 });

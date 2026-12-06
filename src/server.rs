@@ -11,7 +11,10 @@ pub const SSR_STACK_SIZE: usize = 8 * 1024 * 1024;
 impl App {
     /// Process-lifetime entry point. Tokio installs process-wide signal handlers on Unix.
     pub fn serve(self, default_address: &str) -> io::Result<()> {
-        self.run(default_address, shutdown_signal)
+        self.run(async {
+            let (listener, url) = bind_configured(default_address).await?;
+            Ok(Some((listener, url, shutdown_signal()?)))
+        })
     }
 
     /// Run on a private SSR runtime with a caller-owned shutdown future.
@@ -21,7 +24,10 @@ impl App {
         default_address: &str,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
-        self.run(default_address, || Ok(shutdown))
+        self.run(start_until_shutdown(
+            bind_configured(default_address),
+            shutdown,
+        ))
     }
 
     /// Await the built-in server from a Tokio host, including a current-thread runtime.
@@ -30,20 +36,27 @@ impl App {
         address: impl Into<String>,
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
-        let address = address.into();
+        self.serve_async(bind_configured(address.into()), shutdown)
+            .await
+    }
+
+    async fn serve_async(
+        self,
+        bind: impl Future<Output = io::Result<(TcpListener, Url)>> + Send + 'static,
+        shutdown: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
         let (cancel, cancelled) = oneshot::channel::<()>();
         let (done, result) = oneshot::channel();
         std::thread::Builder::new()
             .name("rustjx-server".into())
             .spawn(move || {
-                let result = self.run_private(&address, || {
-                    Ok(async move {
-                        tokio::select! {
-                            _ = cancelled => {},
-                            _ = shutdown => {},
-                        }
-                    })
-                });
+                let shutdown = async move {
+                    tokio::select! {
+                        _ = cancelled => {},
+                        _ = shutdown => {},
+                    }
+                };
+                let result = self.run_private(start_until_shutdown(bind, shutdown));
                 let _ = done.send(result);
             })?;
         // Dropping this future closes the cancellation channel, including during startup.
@@ -52,7 +65,10 @@ impl App {
         result
     }
 
-    fn run<F>(self, default_address: &str, setup: impl FnOnce() -> io::Result<F>) -> io::Result<()>
+    fn run<F>(
+        self,
+        startup: impl Future<Output = io::Result<Option<(TcpListener, Url, F)>>>,
+    ) -> io::Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -61,13 +77,12 @@ impl App {
                 "use App::serve_async_with_shutdown or App::into_router inside a Tokio runtime",
             ));
         }
-        self.run_private(default_address, setup)
+        self.run_private(startup)
     }
 
     fn run_private<F>(
         self,
-        default_address: &str,
-        setup: impl FnOnce() -> io::Result<F>,
+        startup: impl Future<Output = io::Result<Option<(TcpListener, Url, F)>>>,
     ) -> io::Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
@@ -77,11 +92,10 @@ impl App {
             .enable_all()
             .build()?;
         let result = runtime.block_on(async {
-            let address = std::env::var("RUSTJX_ADDR").unwrap_or_else(|_| default_address.into());
-            let listener = TcpListener::bind(address).await?;
+            let Some((listener, url, shutdown)) = startup.await? else {
+                return Ok(());
+            };
             let local = listener.local_addr()?;
-            let url = public_origin(local, std::env::var("RUSTJX_PUBLIC_URL").ok())?;
-            let shutdown = setup()?;
             let cache = self.revalidator();
             let timeout = self.drain_timeout;
             let (stop, stopping) = oneshot::channel();
@@ -134,6 +148,31 @@ impl App {
     }
 }
 
+async fn bind_configured(default_address: impl Into<String>) -> io::Result<(TcpListener, Url)> {
+    let address = std::env::var("RUSTJX_ADDR").unwrap_or_else(|_| default_address.into());
+    let listener = TcpListener::bind(address).await?;
+    let url = public_origin(
+        listener.local_addr()?,
+        std::env::var("RUSTJX_PUBLIC_URL").ok(),
+    )?;
+    Ok((listener, url))
+}
+
+async fn start_until_shutdown<F: Future<Output = ()>>(
+    bind: impl Future<Output = io::Result<(TcpListener, Url)>>,
+    shutdown: F,
+) -> io::Result<Option<(TcpListener, Url, std::pin::Pin<Box<F>>)>> {
+    let mut shutdown = Box::pin(shutdown);
+    tokio::select! {
+        biased;
+        _ = &mut shutdown => Ok(None),
+        result = bind => {
+            let (listener, url) = result?;
+            Ok(Some((listener, url, shutdown)))
+        }
+    }
+}
+
 fn public_origin(local: SocketAddr, configured: Option<String>) -> io::Result<Url> {
     let origin = match configured {
         Some(origin) => origin,
@@ -177,6 +216,99 @@ fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn test_app() -> App {
+        App::new(
+            "en",
+            crate::Assets {
+                server: "",
+                client: "",
+                styles: "",
+                pages: &[],
+            },
+        )
+    }
+
+    async fn bind_loopback(bound: oneshot::Sender<SocketAddr>) -> io::Result<(TcpListener, Url)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        bound.send(addr).unwrap();
+        Ok((listener, public_origin(addr, None)?))
+    }
+
+    #[test]
+    fn embedded_server_releases_its_listener_on_shutdown_or_abort() {
+        let host = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        host.block_on(async {
+            let deadline = Duration::from_secs(5);
+            for abort in [false, true] {
+                let (bound, address) = oneshot::channel();
+                let (stop, shutdown) = oneshot::channel();
+                let task = tokio::spawn(test_app().serve_async(bind_loopback(bound), async {
+                    let _ = shutdown.await;
+                }));
+                let address = tokio::time::timeout(deadline, address)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                drop(tokio::net::TcpStream::connect(address).await.unwrap());
+                let work = tokio::time::timeout(deadline, tokio::task::spawn_blocking(|| 42)).await;
+                if abort {
+                    task.abort();
+                    assert!(task.await.unwrap_err().is_cancelled());
+                } else {
+                    stop.send(()).unwrap();
+                    tokio::time::timeout(deadline, task)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                }
+                tokio::time::timeout(deadline, async {
+                    while std::net::TcpListener::bind(address).is_err() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("shutdown should release the actual bound listener");
+                assert_eq!(work.unwrap().unwrap(), 42);
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn caller_shutdown_and_task_abort_cancel_pending_bind() {
+        for abort in [false, true] {
+            let (entered, waiting) = oneshot::channel();
+            let (release, stalled) = oneshot::channel::<()>();
+            let (stop, shutdown) = oneshot::channel();
+            let bind = async {
+                entered.send(()).unwrap();
+                stalled.await.unwrap();
+                panic!("cancelled startup resumed");
+            };
+            let task = tokio::spawn(test_app().serve_async(bind, async {
+                let _ = shutdown.await;
+            }));
+            waiting.await.unwrap();
+            if abort {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                stop.send(()).unwrap();
+                task.await.unwrap().unwrap();
+            }
+            let mut release = release;
+            tokio::time::timeout(Duration::from_secs(5), release.closed())
+                .await
+                .unwrap();
+            assert!(release.send(()).is_err());
+        }
+    }
+
     #[test]
     fn wildcard_listeners_require_a_concrete_public_origin() {
         for bind in ["0.0.0.0:8080", "[::]:8080"] {

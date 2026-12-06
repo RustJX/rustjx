@@ -305,3 +305,73 @@ fn deadline_cuts_off_a_socket_before_a_busy_handler_yields() {
     assert_eq!(socket.read(&mut [0]).unwrap(), 0);
     child.0.stdin.as_mut().unwrap().write_all(b"x").unwrap();
 }
+
+#[test]
+fn public_async_entry_drains_its_own_ephemeral_listener() {
+    const CHILD: &str = "RUSTJX_ASYNC_ENTRY_TEST";
+    let limit = Duration::from_secs(5);
+    if std::env::var_os(CHILD).is_some() {
+        let (stop, shutdown) = tokio::sync::oneshot::channel::<()>();
+        let stop = std::sync::Arc::new(std::sync::Mutex::new(Some(stop)));
+        let app = App::new(
+            "en",
+            Assets {
+                server: "",
+                client: "",
+                styles: "",
+                pages: &[],
+            },
+        )
+        .api(
+            "/stop",
+            post(move || {
+                let trigger = stop.lock().unwrap().take();
+                async move {
+                    trigger.unwrap().send(()).unwrap();
+                    "drained"
+                }
+            }),
+        );
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(
+                app.serve_async_with_shutdown("127.0.0.1:0", async { shutdown.await.unwrap() }),
+            )
+            .unwrap();
+        return;
+    }
+    let mut child = Server(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "public_async_entry_drains_its_own_ephemeral_listener",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("RUSTJX_ADDR")
+            .env_remove("RUSTJX_PUBLIC_URL")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let address = listening(&output_lines(&mut child), limit).unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(limit)).unwrap();
+    stream
+        .write_all(b"POST /stop HTTP/1.0\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.ends_with("drained"));
+    let deadline = Instant::now() + limit;
+    while child.0.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "async serving future did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(child.0.wait().unwrap().success());
+}

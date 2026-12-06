@@ -426,7 +426,7 @@ impl Page {
         };
         let site = self.site;
         let (tx, rx) = oneshot::channel();
-        tokio::task::spawn_blocking(move || {
+        let job = Arc::new(Mutex::new(Some(move |tx: oneshot::Sender<Response>| {
             let permit = self.permit;
             if tx.is_closed() {
                 return;
@@ -482,8 +482,20 @@ impl Page {
             };
             drop(permit);
             let _ = tx.send(response);
+        })));
+        // Until a worker claims the closure, the request owns its permit and props.
+        let queued = Arc::downgrade(&job);
+        tokio::task::spawn_blocking(move || {
+            if let Some(job) = queued.upgrade() {
+                let work = job.lock().unwrap().take();
+                if let Some(work) = work {
+                    work(tx);
+                }
+            }
         });
-        rx.await.unwrap_or_else(server_error)
+        let result = rx.await.unwrap_or_else(server_error);
+        drop(job);
+        result
     }
 }
 
@@ -582,6 +594,49 @@ mod tests {
                 let body = axum::body::to_bytes(res.into_body(), 10000).await.unwrap();
                 assert!(std::str::from_utf8(&body).unwrap().contains(expected));
             }
+        });
+    }
+
+    #[test]
+    fn dropping_a_queued_page_releases_its_permit_before_the_worker_runs() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let site = site();
+            let (entered, waiting) = oneshot::channel();
+            let (release, stalled) = std::sync::mpsc::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                entered.send(()).unwrap();
+                stalled.recv_timeout(Duration::from_secs(5)).unwrap();
+            });
+            waiting.await.unwrap();
+            struct Cancelled(Arc<AtomicUsize>);
+            impl Serialize for Cancelled {
+                fn serialize<S: serde::Serializer>(
+                    &self,
+                    serializer: S,
+                ) -> Result<S::Ok, S::Error> {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    serializer.serialize_unit()
+                }
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut first =
+                Box::pin(page(&site).render(Cancelled(calls.clone()), Metadata::default()));
+            tokio::select! { biased; _ = &mut first => panic!("worker is occupied"), _ = std::future::ready(()) => {} }
+            assert_eq!(site.0.render_slots.available_permits(), 0);
+            drop(first);
+            let next = page(&site);
+            release.send(()).unwrap();
+            worker.await.unwrap();
+            assert_eq!(
+                next.render((), Metadata::default()).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
         });
     }
 

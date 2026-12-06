@@ -1,9 +1,8 @@
 // Run from the application's directory. Both targets compile the same route tree.
 import { discoverViews } from "./routes";
 import { createRequire } from "node:module";
-import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
-import { hostname } from "node:os";
+import { readFile } from "node:fs/promises";
+import { publishBuild } from "./publish";
 import { dirname, join, resolve, sep } from "node:path";
 
 const requireApp = createRequire(resolve("package.json"));
@@ -94,37 +93,6 @@ function rustString(text: string) {
 const [server, client] = await Promise.all([bundle("server"), bundle("client")]);
 // Publish these immutable files to a shared asset origin before a rolling deployment.
 const styles = await readFile("app/style.css", "utf8");
-const publicAssets = join("dist", "public", "assets");
-await mkdir(publicAssets, { recursive: true });
-// Stage on the destination filesystem, outside the published asset directory.
-const staging = join("dist", ".rustjx-stage");
-await mkdir(staging, { recursive: true });
-const host = createHash("sha256").update(hostname()).digest("hex");
-for (const name of await readdir(staging)) {
-  const match = /^([a-f0-9]{64})-([1-9][0-9]*)-([a-f0-9-]{36})$/.exec(name);
-  if (!match || match[1] !== host) continue;
-  try {
-    process.kill(Number(match[2]), 0);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ESRCH") {
-      await rm(join(staging, name), { force: true });
-    }
-  }
-}
-for (const [body, extension] of [[client, "js"], [styles, "css"]]) {
-  const digest = createHash("sha256").update(body).digest("hex");
-  await publish(join(publicAssets, `rustjx-v1-${digest}.${extension}`), body);
-}
 // Cargo reads one immutable snapshot even if two builds publish concurrently.
 const snapshot = `(${rustString(server)},${rustString(client)},${rustString(styles)},&[${pages.map(rustString).join(",")}])\n`;
-await publish(join("dist", "assets.rs"), snapshot);
-
-async function publish(destination: string, text: string) {
-  const temporary = join(staging, host + "-" + process.pid + "-" + randomUUID());
-  try {
-    await writeFile(temporary, text, { flag: "wx" });
-    await rename(temporary, destination);
-  } finally {
-    await rm(temporary, { force: true });
-  }
-}
+await publishBuild(client, styles, snapshot);
