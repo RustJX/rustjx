@@ -13,7 +13,7 @@ cargo fmt --all --check
 cargo test --locked
 ```
 
-Bun and esbuild compile application bundles at build time. The deployed Rust executable embeds the bundles and runs SSR without a Node.js service.
+Use matching React 19 and React DOM 19 versions. Bun and esbuild compile both bundles into a single atomic asset snapshot. Rebuild the application bundles before compiling the Rust binary. The deployed Rust executable embeds the bundles and runs SSR without a Node.js service.
 
 ## Contributing
 

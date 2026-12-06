@@ -14,6 +14,13 @@ pub struct Metadata {
     pub og_image: Option<String>,
 }
 
+pub(crate) fn public_url_allowed(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.has_host()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
 impl Metadata {
     pub fn title(text: impl Into<String>) -> Self {
         Self {
@@ -43,11 +50,7 @@ impl Metadata {
         if let Some(title) = &self.title {
             write!(html, "<title data-rustjx-head>{}</title>", escape(title)).unwrap();
         }
-        let absolute = |value: &str| {
-            base.join(value)
-                .ok()
-                .filter(|url| matches!(url.scheme(), "http" | "https"))
-        };
+        let absolute = |value: &str| base.join(value).ok().filter(public_url_allowed);
         let canonical = self.canonical.as_deref().and_then(absolute);
         let image = self.og_image.as_deref().and_then(absolute);
         if let Some(url) = &canonical {
@@ -99,6 +102,18 @@ pub(crate) fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn credentialed_urls_never_enter_the_document_head() {
+        let base = Url::parse("https://user:example@example.test/").unwrap();
+        assert!(!public_url_allowed(&base));
+        let meta = Metadata {
+            canonical: Some("/post".into()),
+            og_image: Some("https://user@example.test/image".into()),
+            ..Metadata::default()
+        };
+        assert!(meta.head(&base).is_empty());
+    }
+
     #[test]
     fn escaped_fields_and_absolute_image_survive_inheritance() {
         let mut meta = Metadata {

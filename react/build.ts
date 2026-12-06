@@ -1,11 +1,17 @@
 // Run from the application's directory. Both targets compile the same route tree.
 import { createRequire } from "node:module";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
 import { dirname, join, resolve } from "node:path";
 
 const requireApp = createRequire(resolve("package.json"));
 const { build } = requireApp("esbuild");
 const reactDom = dirname(requireApp.resolve("react-dom/package.json"));
+const reactVersion = requireApp("react/package.json").version;
+const domVersion = requireApp("react-dom/package.json").version;
+if (!reactVersion.startsWith("19.") || domVersion !== reactVersion) {
+  throw new Error(`RustJX requires matching React 19 and React DOM 19 versions (found ${reactVersion} and ${domVersion}).`);
+}
 const files = Array.from(new Bun.Glob("**/*.tsx").scanSync({ cwd: "app" })).sort();
 const components = new Map<string, string>();
 function component(file: string) {
@@ -62,12 +68,34 @@ const entries = {
       flushSync(() => root.render(tree));
     });`,
 };
+async function bundle(name: keyof typeof entries): Promise<string> {
+  const result = await build({
+    stdin: { contents: shared + "\n" + entries[name], resolveDir: resolve("."), sourcefile: name + ".js" },
+    write: false, bundle: true, minify: true, format: "iife",
+    platform: "browser", target: "es2020", jsx: "automatic",
+    define: { "process.env.NODE_ENV": JSON.stringify("production") },
+    alias: { "react-dom/server": join(reactDom, "cjs/react-dom-server-legacy.browser.production.js") },
+  });
+  return result.outputFiles[0].text;
+}
+
+function rustString(text: string) {
+  return '"' + text.replace(/["\\\r\n\0]/g, c => {
+    if (c === "\r") return "\\r";
+    if (c === "\n") return "\\n";
+    if (c === "\0") return "\\0";
+    return "\\" + c;
+  }) + '"';
+}
+
+const [server, client] = await Promise.all([bundle("server"), bundle("client")]);
+// Cargo reads one immutable snapshot even if two builds publish concurrently.
+const snapshot = `(${rustString(server)},${rustString(client)},&[${pages.map(rustString).join(",")}])\n`;
 await mkdir("dist", { recursive: true });
-await Promise.all(Object.entries(entries).map(([name, entry]) => build({
-  stdin: { contents: shared + "\n" + entry, resolveDir: resolve("."), sourcefile: name + ".js" },
-  outfile: `dist/${name}.js`, bundle: true, minify: true, format: "iife",
-  platform: "browser", target: "es2020", jsx: "automatic",
-  define: { "process.env.NODE_ENV": JSON.stringify("production") },
-  alias: { "react-dom/server": join(reactDom, "cjs/react-dom-server-legacy.browser.production.js") },
-})));
-await writeFile("dist/pages.rs", "&" + JSON.stringify(pages) + "\n");
+const temporary = join("dist", `assets-${randomUUID()}.tmp`);
+try {
+  await writeFile(temporary, snapshot, { flag: "wx" });
+  await rename(temporary, "dist/assets.rs");
+} finally {
+  await rm(temporary, { force: true });
+}

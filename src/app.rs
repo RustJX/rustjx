@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     io,
-    sync::{Arc, Once},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -14,11 +14,12 @@ use axum::{
     routing::{MethodRouter, any, get},
 };
 use serde::Serialize;
+use tokio::sync::{Semaphore, oneshot};
 use url::Url;
 
 use crate::{
     Metadata, RedirectKind, Revalidator,
-    metadata::escape,
+    metadata::{escape, public_url_allowed},
     redirect::Rule,
     render,
     revalidation::{PageStamp, events},
@@ -35,14 +36,16 @@ pub struct Assets {
 /// Embed the output of the React build for the calling application.
 #[macro_export]
 macro_rules! assets {
-    () => {
+    () => {{
+        let (server, client, pages) =
+            include!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/assets.rs"));
         $crate::Assets {
-            server: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/server.js")),
-            client: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/client.js")),
+            server,
+            client,
+            pages,
             styles: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/app/style.css")),
-            pages: include!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/pages.rs")),
         }
-    };
+    }};
 }
 
 #[derive(Clone)]
@@ -119,10 +122,17 @@ impl App {
     }
 
     pub fn into_router(self, public_url: Url) -> Router {
+        assert!(
+            public_url_allowed(&public_url),
+            "expected a credential-free HTTP(S) public URL"
+        );
         let assets = self.assets;
         let site = Site(Arc::new(Settings {
             revalidator: self.revalidator,
-            first_render: Once::new(),
+            initialized: Mutex::new(false),
+            render_slots: Arc::new(Semaphore::new(
+                std::thread::available_parallelism().map_or(1, |n| n.get()),
+            )),
             assets,
             public_url,
             lang: self.lang,
@@ -169,8 +179,10 @@ impl App {
                 let origin = std::env::var("RUSTJX_PUBLIC_URL")
                     .unwrap_or_else(|_| format!("http://{local}"));
                 let url = Url::parse(&origin).map_err(io::Error::other)?;
-                if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
-                    return Err(io::Error::other("expected an absolute HTTP(S) public URL"));
+                if !public_url_allowed(&url) {
+                    return Err(io::Error::other(
+                        "expected a credential-free HTTP(S) public URL",
+                    ));
                 }
                 let app = self.into_router(url);
                 println!("RustJX http://{local}");
@@ -181,7 +193,8 @@ impl App {
 
 struct Settings {
     revalidator: Revalidator,
-    first_render: Once,
+    initialized: Mutex<bool>,
+    render_slots: Arc<Semaphore>,
     assets: Assets,
     public_url: Url,
     lang: String,
@@ -318,17 +331,37 @@ impl Page {
                 .into_response();
         }
         let site = self.site;
-        let rendered = tokio::task::spawn_blocking(move || {
-            // Boa's Symbol.for registry can assign two IDs on concurrent first
-            // use. Let one React render initialize it before serving the rest.
-            let mut first = None;
-            site.0
-                .first_render
-                .call_once(|| first = Some(render(bundle, &input)));
-            first.unwrap_or_else(|| render(bundle, &input))
-        })
-        .await;
-        match rendered {
+        // Wait on the async side so disconnected requests leave the admission queue.
+        let permit = site
+            .0
+            .render_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("render pool stays open");
+        let (tx, rx) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            // Boa's React symbols need one successful render before parallel use.
+            let mut initialized = site
+                .0
+                .initialized
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if tx.is_closed() {
+                return;
+            }
+            let result = if *initialized {
+                drop(initialized);
+                render(bundle, &input)
+            } else {
+                let first = render(bundle, &input);
+                *initialized = first.is_ok();
+                first
+            };
+            let _ = tx.send(result);
+        });
+        match rx.await {
             Ok(Ok(page)) => (status, [(header::VARY, "Accept")], Html(format!(
                 r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{head}<link rel="stylesheet" href="/assets/style.css"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="/assets/client.js"></script></body></html>"#,
                 page.html, page.props_json
@@ -342,4 +375,91 @@ impl Page {
 fn server_error(error: impl std::fmt::Display) -> Response {
     eprintln!("RustJX SSR: {error}");
     StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const ASSETS: Assets = Assets {
+        server: "globalThis.rustjxRender = () => 'ready'",
+        client: "",
+        styles: "",
+        pages: &["/"],
+    };
+
+    fn site() -> Site {
+        Site(Arc::new(Settings {
+            revalidator: Revalidator::new(),
+            initialized: Mutex::new(false),
+            render_slots: Arc::new(Semaphore::new(1)),
+            assets: ASSETS,
+            public_url: Url::parse("https://example.test").unwrap(),
+            lang: "en".into(),
+            metadata: BTreeMap::new(),
+            client_cache: Duration::ZERO,
+        }))
+    }
+
+    fn page(site: &Site) -> Page {
+        Page {
+            stamp: site.0.revalidator.stamp("/", "/"),
+            client_cache: Duration::ZERO,
+            wants_data: false,
+            site: site.clone(),
+            route: "/".into(),
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "credential-free")]
+    fn router_rejects_credentials_before_serving_requests() {
+        let _ = App::new("en", ASSETS)
+            .into_router(Url::parse("https://user:sample@example.test").unwrap());
+    }
+
+    #[test]
+    fn first_render_can_retry_after_a_serializer_panic() {
+        struct Broken;
+        impl Serialize for Broken {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                panic!("test serializer");
+            }
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let site = site();
+            let failed = page(&site).render(Broken, Metadata::default()).await;
+            assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let next = page(&site).render((), Metadata::default()).await;
+            assert_eq!(next.status(), StatusCode::OK);
+        });
+    }
+
+    #[test]
+    fn cancelled_waiter_never_enters_the_renderer() {
+        struct Count(Arc<AtomicUsize>);
+        impl Serialize for Count {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                s.serialize_unit()
+            }
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let site = site();
+            let gate = site.0.render_slots.acquire().await.unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut waiting =
+                Box::pin(page(&site).render(Count(calls.clone()), Metadata::default()));
+            use futures_util::FutureExt;
+            assert!(waiting.as_mut().now_or_never().is_none());
+            drop(waiting);
+            drop(gate);
+            assert_eq!(
+                page(&site).render((), Metadata::default()).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        });
+    }
 }
