@@ -2,6 +2,10 @@
 name = "rustjx"
 version = "0.1.0"
 edition = "2024"
+description = "Render React applications on a native Rust server with routing, metadata, and client navigation."
+license = "MIT"
+repository = "https://github.com/RustJX/rustjx"
+readme = "README.md"
 
 [dependencies]
 boa_engine = "0.21"

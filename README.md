@@ -14,3 +14,11 @@ cargo test --locked
 ```
 
 Bun and esbuild compile application bundles at build time. The deployed Rust executable embeds the bundles and runs SSR without a Node.js service.
+
+## Contributing
+
+For local setup, bug reports and pull requests, see the [contribution guide](CONTRIBUTING.md). For sensitive reports, follow the [security policy](SECURITY.md).
+
+## License
+
+RustJX is distributed under the [MIT License](LICENSE).

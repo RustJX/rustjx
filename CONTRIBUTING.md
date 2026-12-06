@@ -1,0 +1,26 @@
+# Contributing to RustJX
+
+## Set up the engine
+
+Use a current stable Rust toolchain with the `rustfmt` component. From the root of the engine repository, run the formatting check and tests.
+
+```sh
+cargo fmt --all --check
+cargo test --locked
+```
+
+The Rust server, renderer and revalidation API live in `src/`. The React build tool, client router and page cache live in `react/`. The Rust checks run directly from this checkout.
+
+For changes to the React code, exercise the affected behavior in a RustJX application. From that application's directory, with Bun and its React, React DOM and esbuild dependencies installed, run `bun /path/to/rustjx/react/build.ts` using the path to your checkout. Rebuild the application's Rust binary to embed the new bundles. Include the steps you used to verify the change in your pull request.
+
+## Report a bug or propose a change
+
+For a bug, include the RustJX revision, a small reproduction, the expected behavior and the result you observed. For a feature request, describe what you want an application developer to be able to do. Use the private reporting instructions for suspected vulnerabilities. [Security policy](SECURITY.md)
+
+## Submit a pull request
+
+Work on a branch and keep each pull request focused on one change. Explain its effect on applications, list the checks you ran and add a regression test when fixing a bug. Write code comments, documentation, commits and pull request text in English.
+
+Use `type(scope): description` for commits and pull request titles. Keep the title within 72 characters. For example, `fix(router): preserve query parameters on redirect`.
+
+By submitting a contribution, you agree to license it under the project's [MIT License](LICENSE). Contributions should contain work you have permission to submit.
