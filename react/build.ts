@@ -31,9 +31,13 @@ function routeFor(dir: string) {
 }
 const pages: string[] = [];
 const views: string[] = [];
+const sources = new Map<string, string>();
 for (const file of files.filter(f => f === "page.tsx" || f.endsWith("/page.tsx") || f === "not-found.tsx")) {
   let dir = dirname(file);
   const route = file === "not-found.tsx" ? "#not-found" : routeFor(dir);
+  const previous = sources.get(route);
+  if (previous) throw new Error(`Duplicate route ${route}: app/${previous} and app/${file}`);
+  sources.set(route, file);
   if (route !== "#not-found") pages.push(route);
   let tree = `createElement(${component(file)}, { ...props, key: pageKey })`;
   while (true) {

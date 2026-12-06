@@ -9,7 +9,7 @@ cargo fmt --all --check
 cargo test --locked
 ```
 
-The Rust server, renderer and revalidation API live in `src/`. The React build tool, client router and page cache live in `react/`. The Rust checks run directly from this checkout. With Bun installed, run the client router regression tests with `bun test tests/navigation.test.ts`.
+The Rust server, renderer and revalidation API live in `src/`. The React build tool, client router and page cache live in `react/`. The Rust checks run directly from this checkout. With Bun installed, run the client router regression tests with `bun test tests`.
 
 For changes to the React code, exercise the affected behavior in a RustJX application. From that application's directory, with Bun and its React, React DOM and esbuild dependencies installed, run `bun /path/to/rustjx/react/build.ts` using the path to your checkout. Rebuild the application's Rust binary to embed the new bundles. Include the steps you used to verify the change in your pull request.
 

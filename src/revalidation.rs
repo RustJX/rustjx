@@ -14,9 +14,9 @@ use axum::{
         sse::{Event, KeepAlive},
     },
 };
-use futures_util::stream;
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 use crate::Site;
 
@@ -31,6 +31,7 @@ struct Channel {
     epoch: String,
     revision: Mutex<u64>,
     changes: broadcast::Sender<Change>,
+    shutdown: watch::Sender<bool>,
 }
 
 /// Cloneable, app-scoped handle. Extract it directly in an Axum handler or
@@ -58,6 +59,7 @@ impl Revalidator {
             epoch,
             revision: Mutex::new(0),
             changes,
+            shutdown: watch::channel(false).0,
         }))
     }
 
@@ -95,6 +97,12 @@ impl Revalidator {
         self.publish(None);
     }
 
+    /// End existing event streams and reject new subscriptions while the server drains.
+    /// Call this from the signal passed to Axum's with_graceful_shutdown.
+    pub fn close_streams(&self) {
+        self.0.shutdown.send_replace(true);
+    }
+
     fn publish(&self, token: Option<String>) {
         let mut revision = self.0.revision.lock().unwrap();
         *revision += 1;
@@ -127,6 +135,10 @@ pub(crate) async fn events(
     Query(query): Query<Subscription>,
     headers: HeaderMap,
 ) -> Response {
+    let mut shutdown = cache.0.shutdown.subscribe();
+    if *shutdown.borrow() {
+        return axum::http::StatusCode::NO_CONTENT.into_response();
+    }
     let (cursor, changes) = cache.subscribe();
     let known = headers
         .get("last-event-id")
@@ -165,7 +177,10 @@ pub(crate) async fn events(
             (header::CACHE_CONTROL, "no-store"),
             (header::HeaderName::from_static("x-accel-buffering"), "no"),
         ],
-        Sse::new(events).keep_alive(KeepAlive::default()),
+        Sse::new(events.take_until(async move {
+            let _ = shutdown.wait_for(|closed| *closed).await;
+        }))
+        .keep_alive(KeepAlive::default()),
     )
         .into_response()
 }
@@ -173,6 +188,33 @@ pub(crate) async fn events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_finishes_an_idle_response_and_refuses_new_streams() {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let cache = Revalidator::new();
+            let subscribe = || {
+                events(
+                    cache.clone(),
+                    Query(Subscription { since: None }),
+                    HeaderMap::new(),
+                )
+            };
+            let mut body = subscribe().await.into_body().into_data_stream();
+            assert!(body.next().await.is_some());
+            cache.close_streams();
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), body.next())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                subscribe().await.status(),
+                axum::http::StatusCode::NO_CONTENT
+            );
+        });
+    }
 
     #[test]
     fn path_and_route_patterns_match_only_their_own_keys() {

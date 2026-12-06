@@ -1,10 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { startNavigation } from "../react/navigation";
 import { forgetPage } from "../react/page-cache";
 
 // The transport, clock and events are controlled separately so a click can
 // adopt a read before its headers arrive.
-function browser() {
+function browser(initialLifetime = 300) {
   const location = Object.assign(new URL("https://example.test/start"), {
     assign: (url: string) => fallbacks.push(["assign", url]),
     replace: (url: string) => fallbacks.push(["replace", url]),
@@ -12,7 +12,7 @@ function browser() {
   const fallbacks: string[][] = [];
   const pushes: string[] = [];
   const renders: unknown[] = [];
-  const requests: { href: string; init: RequestInit; finish: (ttl?: number, policy?: string, status?: number) => void }[] = [];
+  const requests: { href: string; init: RequestInit; reject: () => void; finish: (ttl?: number, policy?: string, status?: number, headers?: Record<string, string>, epoch?: string) => void }[] = [];
   const listeners = new Map<string, Function>();
   const timers = new Map<number, Function>();
   const props = { textContent: "" };
@@ -27,20 +27,23 @@ function browser() {
   const listen = (type: string, fn: Function) => listeners.set(type, fn);
   const window = {
     location, EventSource: Stream,
-    addEventListener: listen, scrollTo() {},
+    performance: { getEntriesByType: () => [{ nextHopProtocol: "h2" }] },
+    scrollX: 0, scrollY: 0,
+    addEventListener: listen, scrollTo(x: number, y: number) { this.scrollX = x; this.scrollY = y; },
     history: {
-      pushState(_: unknown, __: string, href: string) { pushes.push(href); location.href = href; },
-      replaceState(_: unknown, __: string, href: string) { location.href = href; },
+      state: null as unknown,
+      pushState(state: unknown, _: string, href: string) { this.state = state; pushes.push(href); location.href = href; },
+      replaceState(state: unknown, _: string, href?: string) { this.state = state; if (href) location.href = href; },
     },
     setTimeout(fn: Function) { const id = ++nextTimer; timers.set(id, fn); return id; },
     clearTimeout(id: number) { timers.delete(id); },
     fetch(href: string, init: RequestInit) {
-      return new Promise(resolve => {
+      return new Promise((resolve, reject) => {
         const version = requests.length + 1;
-        requests.push({ href, init, finish(ttl = 300, policy = "", status = 200) {
+        requests.push({ href, init, reject: () => reject(new TypeError("fetch failed")), finish(ttl = 300, policy = "", status = 200, headers = {}, epoch = "replicaA") {
           resolve({ ok: status === 200, status, url: href,
-            headers: new Headers({ "Content-Type": "application/vnd.rustjx.page+json", "Cache-Control": policy }),
-            json: async () => ({ view: "post", props: { version, text: "<<example" }, head: "", cacheSeconds: ttl }),
+            headers: new Headers({ "Content-Type": "application/vnd.rustjx.page+json", "Cache-Control": policy, ...headers }),
+            json: async () => ({ view: "post", props: { version, text: "<<example" }, head: "", cacheSeconds: ttl, revalidation: { cursor: epoch + "-0", keys: [] } }),
           });
         } });
       });
@@ -53,16 +56,16 @@ function browser() {
     head: { querySelectorAll: () => [], append() {} },
   };
   Object.assign(globalThis, { window, document });
-  startNavigation({ view: "initial", props: {}, cacheSeconds: 300, revalidation: { keys: [], cursor: "0" } },
+  startNavigation({ view: "initial", props: {}, cacheSeconds: initialLifetime, revalidation: { keys: [], cursor: "replicaA-0" } },
     page => renders.push(page.props));
-  const ready = () => streams.at(-1)!.onmessage!({ data: "ready", lastEventId: "1" });
-  ready();
+  const ready = () => streams.at(-1)!.onmessage!({ data: "ready", lastEventId: "replicaA-1" });
+  if (initialLifetime) ready();
   function link(type: string, path: string) {
     const anchor = { href: new URL(path, location).href, hasAttribute: (a: string) => a === "data-rustjx-prefetch",
       relList: { contains: () => false } };
     listeners.get(type)!({ button: 0, preventDefault() {}, target: { closest: () => anchor } });
   }
-  return { requests, renders, fallbacks, pushes, props, streams, location, listeners, timers, ready,
+  return { window, link, requests, renders, fallbacks, pushes, props, streams, location, listeners, timers, ready,
     hover: (path: string) => link("mouseover", path), click: (path: string) => link("click", path),
     clear: (path: string) => globalThis.window.RustJX.clearPageCache(path) };
 }
@@ -133,11 +136,11 @@ test("a closed stream can reconnect and manual redirects use document navigation
   expect(tab.streams.length).toBe(2);
   expect(tab.requests.length).toBe(0);
   tab.ready();
-  tab.click("/post#original");
-  expect(tab.requests[0].init.redirect).toBe("manual");
-  tab.requests[0].finish(0, "", 302);
+  tab.click("/redirect#original");
+  expect(tab.requests[1].init.redirect).toBe("manual");
+  tab.requests[1].finish(0, "", 302);
   await settle();
-  expect(tab.fallbacks).toEqual([["assign", "https://example.test/post#original"]]);
+  expect(tab.fallbacks).toEqual([["assign", "https://example.test/redirect#original"]]);
 });
 
 for (const traversal of [false, true]) {
@@ -158,3 +161,106 @@ for (const traversal of [false, true]) {
     expect(tab.fallbacks).toEqual([[traversal ? "replace" : "assign", "https://example.test/post"]]);
   });
 }
+
+test("self-link refreshes a positive lifetime only after expiry", async () => {
+  const clock = spyOn(Date, "now").mockReturnValue(1000);
+  try {
+    const tab = browser();
+    tab.click("/start");
+    tab.requests[0].finish(1);
+    await settle();
+    clock.mockReturnValue(1999);
+    tab.click("/start");
+    expect(tab.requests.length).toBe(1);
+    clock.mockReturnValue(2000);
+    tab.click("/start");
+    expect(tab.requests.length).toBe(2);
+    expect(tab.pushes).toEqual([]);
+  } finally { clock.mockRestore(); }
+});
+
+for (const [policy, headers, epoch] of [
+  ["", { Vary: "Cookie" }, "replicaA"],
+  ["", { Vary: "*" }, "replicaA"],
+  ["max-age=0", {}, "replicaA"],
+  ["max-age=10", { Age: "10" }, "replicaA"],
+  ["", { Vary: "Accept" }, "replicaB"],
+] as [string, Record<string, string>, string][]) {
+  test(`prefetch and visited cache respect ${JSON.stringify({policy, headers, epoch})}`, async () => {
+    const tab = browser();
+    tab.hover("/post");
+    tab.requests[0].finish(300, policy, 200, headers, epoch);
+    await settle();
+    tab.click("/post");
+    expect(tab.requests.length).toBe(2);
+    tab.requests[1].finish(300, policy, 200, headers, epoch);
+    await settle();
+    tab.click("/post");
+    expect(tab.requests.length).toBe(3);
+  });
+}
+
+test("a single focus opens a stream and starts prefetch on readiness", () => {
+  const tab = browser(0);
+  tab.link("focusin", "/post");
+  expect(tab.streams.length).toBe(1);
+  expect(tab.requests.length).toBe(0);
+  tab.ready();
+  expect(tab.requests.length).toBe(1);
+});
+
+for (const cancel of [true, false]) {
+  test(`a rejected adopted prefetch retries only for a live visit (cancel=${cancel})`, async () => {
+    const tab = browser();
+    tab.hover("/post");
+    tab.click("/post");
+    if (cancel) tab.listeners.get("pagehide")!();
+    tab.requests[0].reject();
+    await settle();
+    expect(tab.requests.length).toBe(cancel ? 1 : 2);
+    if (!cancel) {
+      tab.requests[1].finish();
+      await settle();
+      expect(tab.location.pathname).toBe("/post");
+    }
+    expect(tab.fallbacks).toEqual([]);
+  });
+}
+
+test("BFCache restore cancels the old read and reconciles a pending traversal", async () => {
+  const tab = browser();
+  tab.location.pathname = "/back";
+  tab.listeners.get("popstate")!();
+  tab.listeners.get("pagehide")!();
+  expect(tab.requests[0].init.signal?.aborted).toBe(true);
+  tab.listeners.get("pageshow")!({ persisted: true });
+  tab.requests[0].finish();
+  await settle();
+  expect(tab.renders).toEqual([]);
+  tab.requests[1].finish();
+  await settle();
+  expect(tab.renders.length).toBe(1);
+  expect(tab.pushes).toEqual([]);
+});
+
+test("traversal restores the entry offset after the delayed render", async () => {
+  const tab = browser();
+  const originalEntry = tab.window.history.state;
+  tab.window.scrollY = 1200;
+  tab.click("/short");
+  tab.requests[0].finish();
+  await settle();
+  expect(tab.window.scrollY).toBe(0);
+  tab.location.pathname = "/start";
+  tab.window.history.state = originalEntry;
+  tab.listeners.get("popstate")!();
+  expect(tab.window.scrollY).toBe(0);
+  tab.requests[1].finish();
+  await settle();
+  expect(tab.window.scrollY).toBe(1200);
+  tab.window.scrollY = 200;
+  tab.location.hash = "#heading";
+  tab.listeners.get("popstate")!();
+  expect(tab.window.scrollY).toBe(200);
+  expect(tab.requests.length).toBe(2);
+});

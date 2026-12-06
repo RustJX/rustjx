@@ -1,4 +1,6 @@
 /// <reference path="./client.d.ts" />
+import { scrollHistory } from "./scroll";
+import { withStreamSlot } from "./stream-slot";
 import {
   cachedPage, forgetPage, rememberPage,
   type LoadedPage, type PageData,
@@ -6,6 +8,7 @@ import {
 const pageType = "application/vnd.rustjx.page+json";
 
 async function loadPage(url: URL, signal: AbortSignal): Promise<LoadedPage> {
+  const requestTime = Date.now();
   const response = await window.fetch(url.href, {
     headers: { Accept: pageType }, signal, redirect: "manual", mode: "same-origin", cache: "no-store",
   });
@@ -14,10 +17,29 @@ async function loadPage(url: URL, signal: AbortSignal): Promise<LoadedPage> {
   }
   const finalUrl = new URL(response.url);
   if (finalUrl.origin !== window.location.origin) throw new Error("Different origin");
+  const received = Date.now();
+  const headers = response.headers;
+  const directives = (headers.get("cache-control") ?? "").toLowerCase().split(",").map(value => value.trim());
+  const vary = (headers.get("vary") ?? "").toLowerCase().split(",").map(field => field.trim());
+  const noStore = vary.some(field => field !== "" && field !== "accept")
+    || directives.some(value => /^(no-cache|no-store)(?:\s*=|$)/.test(value));
+  const maxAges = directives.filter(value => /^max-age(?:\s*=|$)/.test(value));
+  const date = Date.parse(headers.get("date") ?? "");
+  const age = Number(headers.get("age") ?? 0) * 1000;
+  const elapsed = Math.max(0, received - requestTime);
+  const currentAge = Math.max(Number.isFinite(date) ? received - date : 0, age + elapsed);
+  let httpLifetime = Infinity;
+  if (maxAges.length) {
+    httpLifetime = Math.min(...maxAges.map(value => {
+      const seconds = /^max-age\s*=\s*(?:"(\d+)"|(\d+))$/.exec(value);
+      return seconds ? Number(seconds[1] ?? seconds[2]) * 1000 : 0;
+    })) - currentAge;
+  } else if (headers.has("expires")) {
+    httpLifetime = Date.parse(headers.get("expires")!) - (Number.isFinite(date) ? date : received) - currentAge;
+  }
   const page: PageData = await response.json();
-  const directives = (response.headers.get("cache-control") ?? "").toLowerCase().split(",").map(value => value.trim().split("=")[0].trim());
-  const noStore = directives.includes("no-store") || directives.includes("no-cache");
-  const expiresAt = response.ok ? Date.now() + (page.cacheSeconds ?? 0) * 1000 : 0;
+  const lifetime = Math.min((page.cacheSeconds ?? 0) * 1000, httpLifetime);
+  const expiresAt = response.ok && lifetime > 0 ? received + lifetime : 0;
   return { page, href: finalUrl.href, expiresAt, noStore };
 }
 
@@ -31,8 +53,10 @@ function localLink(event: Event) {
 }
 
 export function startNavigation(initial: Omit<PageData, "head">, render: (page: PageData, path: string) => void) {
+  const scroll = scrollHistory();
   let connected = false;
   let displayed = window.location.pathname + window.location.search;
+  let selectedPath = displayed;
   // The final document headers can be set by middleware. Only fetch responses
   // expose Cache-Control to the router, so SSR props are used for hydration only.
   function read(url: URL, signal: AbortSignal) {
@@ -82,6 +106,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
   }
 
   function clearPrefetches() {
+    waiting.clear();
     for (const key of prepared.keys()) discard(key);
     for (const entry of active.values()) entry.controller.abort();
   }
@@ -100,36 +125,81 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
 
   let source: EventSource | undefined;
   let cursor = initial.revalidation?.cursor;
+  let lease: AbortController | undefined;
+  const waiting = new Map<string, URL>();
+  function sameDomain(result: LoadedPage) {
+    const pageEpoch = result.page.revalidation?.cursor.split("-")[0];
+    return connected && !!pageEpoch && pageEpoch === cursor?.split("-")[0];
+  }
+  function disconnect() {
+    source?.close();
+    source = undefined;
+    lease?.abort();
+    lease = undefined;
+    connected = false;
+  }
   function subscribe() {
-    if (!cursor || source || !window.EventSource) return;
-    source = new window.EventSource("/_rustjx/revalidation?since=" + encodeURIComponent(cursor));
-    source.onmessage = event => {
-      cursor = event.lastEventId;
-      if (event.data === "reset") invalidate();
-      else if (event.data !== "ready") invalidate(event.data);
-      connected = true;
-    };
-    source.onerror = () => {
-      connected = false;
-      if (source?.readyState === 2) source = undefined;
-      invalidate();
-    };
+    if (!cursor || lease || !window.EventSource) return;
+    const attempt = new AbortController();
+    lease = attempt;
+    void withStreamSlot(attempt.signal, () => {
+      const stream = new window.EventSource("/_rustjx/revalidation?since=" + encodeURIComponent(cursor!));
+      source = stream;
+      stream.onmessage = event => {
+        if (source !== stream) return;
+        const previous = cursor?.split("-")[0];
+        cursor = event.lastEventId;
+        if (event.data === "reset" || previous !== cursor.split("-")[0]) invalidate();
+        else if (event.data !== "ready") invalidate(event.data);
+        connected = true;
+        const destinations = [...waiting.values()];
+        waiting.clear();
+        for (const url of destinations) startPrefetch(url);
+      };
+      stream.onerror = () => {
+        if (source !== stream) return;
+        connected = false;
+        invalidate();
+        if (stream.readyState === 2) disconnect();
+      };
+    }).catch(() => { if (lease === attempt) disconnect(); }).finally(() => {
+      if (lease === attempt) {
+        lease = undefined;
+        waiting.clear();
+      }
+    });
   }
   if (initial.cacheSeconds || document.querySelector("a[data-rustjx-prefetch]")) subscribe();
   window.addEventListener("pagehide", () => {
+    if (displayed === window.location.pathname + window.location.search) scroll.save();
+    pending?.controller.abort();
+    waiting.clear();
     clearPrefetches();
-    source?.close();
-    source = undefined;
-    connected = false;
+    disconnect();
   });
-  window.addEventListener("pageshow", event => { if (event.persisted) subscribe(); });
+  window.addEventListener("pageshow", event => {
+    if (!event.persisted) return;
+    scroll.select();
+    selectedPath = window.location.pathname + window.location.search;
+    subscribe();
+    if (window.location.pathname + window.location.search !== displayed) {
+      void visit(new URL(window.location.href), true, true);
+    }
+  });
 
   function prefetch(event: Event) {
     const destination = localLink(event);
     if (!destination?.link.hasAttribute("data-rustjx-prefetch")) return;
     const { url } = destination;
-    subscribe();
-    if (!connected) return;
+    if (!connected) {
+      subscribe();
+      if (lease && waiting.size < 4) waiting.set(url.pathname + url.search, url);
+      return;
+    }
+    startPrefetch(url);
+  }
+
+  function startPrefetch(url: URL) {
     const key = url.pathname + url.search;
     if (key === displayed || key === pending?.key || active.has(key) || prepared.has(key) || cachedPage(key)) return;
     if (active.size >= 4) return;
@@ -138,7 +208,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
     active.set(key, { read: speculative, controller });
     void speculative.loading.then(result => {
       const remaining = result.expiresAt - Date.now();
-      if (controller.signal.aborted || speculative.stale() || result.noStore || remaining <= 0) return;
+      if (!sameDomain(result) || controller.signal.aborted || speculative.stale() || result.noStore || remaining <= 0) return;
       if (prepared.size >= 16) discard(prepared.keys().next().value!);
       const timer = window.setTimeout(() => discard(key), Math.min(remaining, 60_000));
       prepared.set(key, { result, timer });
@@ -147,12 +217,13 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
   document.addEventListener("mouseover", prefetch);
   document.addEventListener("focusin", prefetch);
 
-  async function visit(url: URL, traversal: boolean) {
+  async function visit(url: URL, traversal: boolean, restoreScroll = false) {
     pending?.controller.abort();
     const request = new AbortController();
     const key = url.pathname + url.search;
     const visitRequest: Visit = { controller: request, key };
     pending = visitRequest;
+    waiting.clear();
     let replaceOnFailure = traversal;
     try {
       let loaded = connected ? cachedPage(key) : undefined;
@@ -164,9 +235,17 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       for (let attempt = 0; !loaded && attempt < 3; attempt++) {
         const current = speculative?.read ?? read(url, request.signal);
         visitRequest.read = current;
-        const result = await current.loading;
+        let result: LoadedPage;
+        try {
+          result = await current.loading;
+        } catch (error) {
+          if (request.signal.aborted) return;
+          if (!speculative) throw error;
+          speculative = undefined;
+          continue;
+        }
         if (request.signal.aborted) return;
-        const reusable = !result.noStore && result.expiresAt > Date.now();
+        const reusable = sameDomain(result) && !result.noStore && result.expiresAt > Date.now();
         if (!current.stale() && (!speculative || reusable)) loaded = result;
         speculative = undefined;
       }
@@ -178,13 +257,17 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       if (traversal) {
         if (target.href !== window.location.href) window.history.replaceState(window.history.state, "", target.href);
       } else {
+        if (displayed === window.location.pathname + window.location.search) scroll.save();
         window.history.pushState(null, "", target.href);
+        scroll.select();
         replaceOnFailure = true;
       }
       displayed = target.pathname + target.search;
+      selectedPath = displayed;
       if (!source && page.revalidation) cursor = page.revalidation.cursor;
       if (page.cacheSeconds) subscribe();
-      rememberPage(displayed, loaded);
+      if (sameDomain(loaded)) rememberPage(displayed, loaded);
+      else forgetPage(displayed);
       render(page, target.pathname);
 
       const template = document.createElement("template");
@@ -194,6 +277,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       document.getElementById("props")!.textContent =
         JSON.stringify({ view: page.view, props: page.props }).replace(/</g, "\\u003c");
 
+      if (restoreScroll) scroll.restore();
       if (!traversal) {
         const heading = document.querySelector<HTMLElement>("main h1");
         if (heading) {
@@ -234,9 +318,12 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
   });
 
   window.addEventListener("popstate", () => {
+    if (displayed === selectedPath) scroll.save();
+    scroll.select();
+    selectedPath = window.location.pathname + window.location.search;
     pending?.controller.abort();
     if (window.location.pathname + window.location.search !== displayed) {
-      void visit(new URL(window.location.href), true);
+      void visit(new URL(window.location.href), true, true);
     }
   });
 }

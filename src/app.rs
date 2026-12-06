@@ -6,7 +6,7 @@ use std::{
 };
 
 use axum::{
-    Extension, Json, Router,
+    Extension, Router,
     extract::FromRequestParts,
     handler::Handler,
     http::{StatusCode, header, request::Parts},
@@ -320,13 +320,17 @@ impl Page {
                 page: Input<T>,
                 head: String,
             }
+            let body = match serde_json::to_vec(&Navigation { page: input, head }) {
+                Ok(body) => body,
+                Err(error) => return server_error(error),
+            };
             return (
                 status,
                 [
                     (header::CONTENT_TYPE, PAGE_MEDIA_TYPE),
                     (header::VARY, "Accept"),
                 ],
-                Json(Navigation { page: input, head }),
+                body,
             )
                 .into_response();
         }
@@ -417,6 +421,72 @@ mod tests {
     fn router_rejects_credentials_before_serving_requests() {
         let _ = App::new("en", ASSETS)
             .into_router(Url::parse("https://user:sample@example.test").unwrap());
+    }
+
+    #[test]
+    fn navigation_serialization_errors_have_an_error_status_and_no_page_media_type() {
+        struct Invalid;
+        impl Serialize for Invalid {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("invalid test data"))
+            }
+        }
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let mut request = page(&site());
+            request.wants_data = true;
+            let response = request.render(Invalid, Metadata::default()).await;
+            assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert!(!response.headers().contains_key(header::CONTENT_TYPE));
+        });
+    }
+
+    #[test]
+    fn graceful_shutdown_drains_an_open_http_stream() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = App::new("en", ASSETS);
+            let cache = app.revalidator();
+            let (stop, stopping) = oneshot::channel::<()>();
+            let router = app.into_router(Url::parse("https://example.test").unwrap());
+            let server = tokio::spawn(async move {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        stopping.await.unwrap();
+                        cache.close_streams();
+                    })
+                    .await
+                    .unwrap()
+            });
+            tokio::task::spawn_blocking(move || {
+                let mut client = std::net::TcpStream::connect(address).unwrap();
+                client
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                client
+                    .write_all(b"GET /_rustjx/revalidation HTTP/1.0\r\nHost: localhost\r\n\r\n")
+                    .unwrap();
+                let mut reader = BufReader::new(client);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line.starts_with("data: reset") {
+                        break;
+                    }
+                }
+                stop.send(()).unwrap();
+                reader.read_to_end(&mut Vec::new()).unwrap();
+            })
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), server)
+                .await
+                .unwrap()
+                .unwrap();
+        });
     }
 
     #[test]
