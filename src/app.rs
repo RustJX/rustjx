@@ -1,0 +1,345 @@
+use std::{
+    collections::BTreeMap,
+    io,
+    sync::{Arc, Once},
+    time::Duration,
+};
+
+use axum::{
+    Extension, Json, Router,
+    extract::FromRequestParts,
+    handler::Handler,
+    http::{StatusCode, header, request::Parts},
+    response::{Html, IntoResponse, Response},
+    routing::{MethodRouter, any, get},
+};
+use serde::Serialize;
+use url::Url;
+
+use crate::{
+    Metadata, RedirectKind, Revalidator,
+    metadata::escape,
+    redirect::Rule,
+    render,
+    revalidation::{PageStamp, events},
+};
+
+#[derive(Clone, Copy)]
+pub struct Assets {
+    pub server: &'static str,
+    pub client: &'static str,
+    pub styles: &'static str,
+    pub pages: &'static [&'static str],
+}
+
+/// Embed the output of the React build for the calling application.
+#[macro_export]
+macro_rules! assets {
+    () => {
+        $crate::Assets {
+            server: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/server.js")),
+            client: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/client.js")),
+            styles: include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/app/style.css")),
+            pages: include!(concat!(env!("CARGO_MANIFEST_DIR"), "/dist/pages.rs")),
+        }
+    };
+}
+
+#[derive(Clone)]
+struct PageRoute(String);
+
+pub struct App {
+    revalidator: Revalidator,
+    redirects: Router,
+    router: Router<Site>,
+    lang: String,
+    assets: Assets,
+    metadata: BTreeMap<String, Metadata>,
+    client_cache: Duration,
+}
+
+impl App {
+    pub fn new(lang: &str, assets: Assets) -> Self {
+        Self {
+            router: Router::new(),
+            revalidator: Revalidator::new(),
+            redirects: Router::new(),
+            lang: lang.into(),
+            assets,
+            metadata: BTreeMap::new(),
+            client_cache: Duration::ZERO,
+        }
+    }
+
+    /// Obtain the same handle that request handlers can extract.
+    pub fn revalidator(&self) -> Revalidator {
+        self.revalidator.clone()
+    }
+
+    /// Default lifetime of visited pages in the client router. Disabled by default.
+    pub fn client_cache(mut self, lifetime: Duration) -> Self {
+        self.client_cache = lifetime;
+        self
+    }
+
+    /// Register defaults at "/" or a section, e.g. "/blog".
+    pub fn layout_metadata(mut self, route: &str, metadata: Metadata) -> Self {
+        self.metadata.insert(route.to_owned(), metadata);
+        self
+    }
+
+    pub fn page<H, T>(mut self, route: &str, handler: H) -> Self
+    where
+        H: Handler<T, Site>,
+        T: 'static,
+    {
+        assert!(
+            self.assets.pages.contains(&route),
+            "missing React page for {route}"
+        );
+        self.router = self.router.route(
+            route,
+            get(handler).layer(Extension(PageRoute(route.into()))),
+        );
+        self
+    }
+
+    pub fn api(mut self, route: &str, methods: MethodRouter<Site>) -> Self {
+        self.router = self.router.route(route, methods);
+        self
+    }
+
+    pub fn redirect(mut self, source: &str, destination: &str, kind: RedirectKind) -> Self {
+        let rule = Rule::new(source, destination, kind);
+        self.redirects = self.redirects.route(
+            source,
+            any(move |uri: axum::http::Uri| async move { rule.respond(&uri) }),
+        );
+        self
+    }
+
+    pub fn into_router(self, public_url: Url) -> Router {
+        let assets = self.assets;
+        let site = Site(Arc::new(Settings {
+            revalidator: self.revalidator,
+            first_render: Once::new(),
+            assets,
+            public_url,
+            lang: self.lang,
+            metadata: self.metadata,
+            client_cache: self.client_cache,
+        }));
+        let pages = self
+            .router
+            .route("/_rustjx/revalidation", get(events))
+            .route(
+                "/assets/client.js",
+                get(move || async move {
+                    (
+                        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                        assets.client,
+                    )
+                }),
+            )
+            .route(
+                "/assets/style.css",
+                get(move || async move {
+                    (
+                        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                        assets.styles,
+                    )
+                }),
+            )
+            .fallback(|page: Page| async move { page.not_found().await })
+            .with_state(site);
+        self.redirects.fallback_service(pages)
+    }
+
+    pub fn serve(self, default_address: &str) -> io::Result<()> {
+        // Boa parses the application bundle on a blocking worker.
+        tokio::runtime::Builder::new_multi_thread()
+            .thread_stack_size(8 * 1024 * 1024)
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let address =
+                    std::env::var("RUSTJX_ADDR").unwrap_or_else(|_| default_address.into());
+                let listener = tokio::net::TcpListener::bind(address).await?;
+                let local = listener.local_addr()?;
+                let origin = std::env::var("RUSTJX_PUBLIC_URL")
+                    .unwrap_or_else(|_| format!("http://{local}"));
+                let url = Url::parse(&origin).map_err(io::Error::other)?;
+                if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+                    return Err(io::Error::other("expected an absolute HTTP(S) public URL"));
+                }
+                let app = self.into_router(url);
+                println!("RustJX http://{local}");
+                axum::serve(listener, app).await
+            })
+    }
+}
+
+struct Settings {
+    revalidator: Revalidator,
+    first_render: Once,
+    assets: Assets,
+    public_url: Url,
+    lang: String,
+    metadata: BTreeMap<String, Metadata>,
+    client_cache: Duration,
+}
+
+#[derive(Clone)]
+pub struct Site(Arc<Settings>);
+
+impl Site {
+    pub fn revalidator(&self) -> Revalidator {
+        self.0.revalidator.clone()
+    }
+}
+
+const PAGE_MEDIA_TYPE: &str = "application/vnd.rustjx.page+json";
+
+/// Extract in an Axum page handler alongside Path, Query or other extractors.
+pub struct Page {
+    stamp: PageStamp,
+    client_cache: Duration,
+    wants_data: bool,
+    site: Site,
+    route: String,
+}
+
+impl FromRequestParts<Site> for Page {
+    type Rejection = std::convert::Infallible;
+    async fn from_request_parts(parts: &mut Parts, site: &Site) -> Result<Self, Self::Rejection> {
+        let route = parts
+            .extensions
+            .get::<PageRoute>()
+            .map(|r| r.0.as_str())
+            .unwrap_or("/");
+        Ok(Self {
+            stamp: site.0.revalidator.stamp(parts.uri.path(), route),
+            wants_data: parts
+                .headers
+                .get(header::ACCEPT)
+                .is_some_and(|accept| accept.as_bytes() == PAGE_MEDIA_TYPE.as_bytes()),
+            site: site.clone(),
+            client_cache: site.0.client_cache,
+            route: route.into(),
+        })
+    }
+}
+
+impl Page {
+    /// Override this response's client cache lifetime. Zero disables reuse.
+    pub fn client_cache(mut self, lifetime: Duration) -> Self {
+        self.client_cache = lifetime;
+        self
+    }
+
+    pub async fn render(
+        self,
+        props: impl Serialize + Send + 'static,
+        metadata: Metadata,
+    ) -> Response {
+        self.document(props, metadata, StatusCode::OK).await
+    }
+
+    pub async fn not_found(mut self) -> Response {
+        self.route = "#not-found".into();
+        self.document(
+            (),
+            Metadata {
+                robots: Some("noindex".into()),
+                ..Metadata::title("404")
+            },
+            StatusCode::NOT_FOUND,
+        )
+        .await
+    }
+
+    async fn document(
+        self,
+        props: impl Serialize + Send + 'static,
+        metadata: Metadata,
+        status: StatusCode,
+    ) -> Response {
+        let settings = &self.site.0;
+        let mut resolved = settings.metadata.get("/").cloned().unwrap_or_default();
+        let mut prefix = String::new();
+        for segment in self.route.split('/').filter(|s| !s.is_empty()) {
+            prefix.push('/');
+            prefix.push_str(segment);
+            if let Some(layer) = settings.metadata.get(&prefix) {
+                resolved.inherit(layer);
+            }
+        }
+        resolved.inherit(&metadata);
+        if status == StatusCode::NOT_FOUND {
+            resolved.canonical = None;
+        }
+        let head = resolved.head(&settings.public_url);
+        let lang = escape(&settings.lang);
+        let bundle = settings.assets.server;
+        #[derive(Serialize)]
+        struct Input<T> {
+            view: String,
+            props: T,
+            #[serde(rename = "cacheSeconds")]
+            cache_seconds: u64,
+            revalidation: PageStamp,
+        }
+        let input = Input {
+            view: self.route,
+            revalidation: self.stamp,
+            cache_seconds: if status == StatusCode::OK {
+                self.client_cache.as_secs()
+            } else {
+                0
+            },
+            props,
+        };
+        // The same handler supplies SSR and client navigation, including custom 404s.
+        if self.wants_data {
+            #[derive(Serialize)]
+            struct Navigation<T> {
+                #[serde(flatten)]
+                page: Input<T>,
+                head: String,
+            }
+            return (
+                status,
+                [
+                    (header::CONTENT_TYPE, PAGE_MEDIA_TYPE),
+                    (header::VARY, "Accept"),
+                ],
+                Json(Navigation { page: input, head }),
+            )
+                .into_response();
+        }
+        let site = self.site;
+        let rendered = tokio::task::spawn_blocking(move || {
+            // Boa's Symbol.for registry can assign two IDs on concurrent first
+            // use. Let one React render initialize it before serving the rest.
+            let mut first = None;
+            site.0
+                .first_render
+                .call_once(|| first = Some(render(bundle, &input)));
+            first.unwrap_or_else(|| render(bundle, &input))
+        })
+        .await;
+        match rendered {
+            Ok(Ok(page)) => (status, [(header::VARY, "Accept")], Html(format!(
+                r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{head}<link rel="stylesheet" href="/assets/style.css"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="/assets/client.js"></script></body></html>"#,
+                page.html, page.props_json
+            ))).into_response(),
+            Ok(Err(err)) => server_error(err),
+            Err(err) => server_error(err),
+        }
+    }
+}
+
+fn server_error(error: impl std::fmt::Display) -> Response {
+    eprintln!("RustJX SSR: {error}");
+    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+}

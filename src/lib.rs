@@ -1,0 +1,87 @@
+//! Synchronous React SSR in a request-local Boa context.
+//! The application bundle must provide a global `rustjxRender(props)` function.
+
+mod app;
+mod metadata;
+mod redirect;
+mod revalidation;
+
+pub use app::{App, Assets, Page, Site};
+pub use metadata::Metadata;
+pub use redirect::RedirectKind;
+pub use revalidation::{InvalidRevalidationPath, Revalidator};
+
+use boa_engine::{Context, JsValue, Source, js_string};
+use serde::Serialize;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RenderError {
+    #[error("could not serialize page props: {0}")]
+    Props(#[from] serde_json::Error),
+    #[error("server bundle failed: {0}")]
+    Bundle(String),
+}
+
+pub struct RenderedPage {
+    pub html: String,
+    /// Serialized initial props suitable for the text of an application/json script.
+    pub props_json: String,
+}
+
+/// Render a trusted application bundle. Each request gets isolated module state.
+/// Run this synchronous work on a blocking thread with enough stack to parse
+/// the whole bundle. The React demo configures its worker stacks to 8 MiB.
+pub fn render(bundle: &str, props: &impl Serialize) -> Result<RenderedPage, RenderError> {
+    let data = serde_json::to_value(props)?;
+    let mut context = Context::default();
+    let bundle_error = |error: boa_engine::JsError| RenderError::Bundle(error.to_string());
+    context
+        .eval(Source::from_bytes(bundle))
+        .map_err(bundle_error)?;
+    let component = context
+        .global_object()
+        .get(js_string!("rustjxRender"), &mut context)
+        .map_err(bundle_error)?;
+    let render_fn = component
+        .as_callable()
+        .ok_or_else(|| RenderError::Bundle("missing rustjxRender function".into()))?;
+    let argument = JsValue::from_json(&data, &mut context).map_err(bundle_error)?;
+    let value = render_fn
+        .call(&JsValue::undefined(), &[argument], &mut context)
+        .map_err(bundle_error)?;
+    let html = value
+        .as_string()
+        .ok_or_else(|| RenderError::Bundle("rustjxRender must return a string".into()))?;
+    Ok(RenderedPage {
+        html: html.to_std_string_lossy(),
+        props_json: serde_json::to_string(&data)?.replace('<', "\\u003c"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_props_roundtrip_as_data() {
+        let value = "</script> & London ☂";
+        let page = render("globalThis.rustjxRender = (value) => value", &value).unwrap();
+        assert_eq!(page.html, value);
+        assert!(!page.props_json.contains('<'));
+        assert_eq!(
+            serde_json::from_str::<String>(&page.props_json).unwrap(),
+            value
+        );
+    }
+
+    #[test]
+    fn reports_component_exceptions() {
+        let result = render(
+            "globalThis.rustjxRender = () => { throw Error('missing item') }",
+            &(),
+        );
+        assert!(
+            matches!(result, Err(RenderError::Bundle(message)) if message.contains("missing item"))
+        );
+    }
+}
