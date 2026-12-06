@@ -8,7 +8,7 @@ export function fileRoute(path: string) {
       return "{" + name + "}";
     }
     const url = new URL("https://example.invalid/");
-    url.pathname = "/" + segment.replace(/%/g, "%25").replace(/\\/g, "%5C");
+    url.pathname = "/" + segment.replace(/[%\\\t\r\n]/g, encodeURIComponent);
     return url.pathname.slice(1);
   }).join("/");
 }

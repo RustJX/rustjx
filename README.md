@@ -19,7 +19,13 @@ Use matching React 19 and React DOM 19 versions. Bun and esbuild compile both bu
 
 The client reuses a response only while connected to its originating server instance and within both the Rust and HTTP freshness limits. Pages that vary on anything other than the fixed navigation `Accept` header require a fresh request. With multiple replicas, route a tab and its event stream to the same replica and deliver mutations to every replica.
 
-On a browser-facing HTTP/2 or HTTP/3 connection each tab can use its own event stream. On HTTP/1 or when the negotiated protocol is unknown, the router uses Web Locks to reserve at most two streams per origin. Other tabs fetch directly and can claim a free slot on a later interaction. Browsers without Web Locks need a detectable multiplexed connection for cache reuse.
+Both HTML and page JSON default to `Cache-Control: private`. For a page that can be shared, use `page.cache_control(HeaderValue::from_static("public, max-age=60"))` with `axum::http::HeaderValue`. The RustJX client cache lifetime is configured separately.
+
+The browser router uses Web Locks to reserve at most two event streams per origin across tabs. Tabs without a slot or Web Locks fetch pages directly. The server also limits simultaneous streams per instance to 256 by default. Set `App::stream_limit` to adjust the limit. A full server returns HTTP 503 to additional subscriptions. The router fetches fresh page data while disconnected.
+
+`App::page_concurrency` limits simultaneous requests that extract `Page`, from extraction through JSON serialization or HTML rendering. The default is the available CPU parallelism. Excess requests receive HTTP 503 immediately. Place `Page` before expensive request extractors to apply admission first. Both representations run application serializers on blocking workers.
+
+`App::serve` drains in-flight requests and closes revalidation streams on SIGTERM or SIGINT on Unix and Ctrl+C or Ctrl+Break on Windows.
 
 When hosting `App::into_router`, obtain `app.revalidator()` before consuming the app. Call `revalidator.close_streams()` in the signal passed to Axum’s `with_graceful_shutdown`. Open streams then finish, and new subscriptions receive HTTP 204 during shutdown.
 

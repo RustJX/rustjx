@@ -4,9 +4,10 @@ import { forgetPage } from "../react/page-cache";
 
 // The transport, clock and events are controlled separately so a click can
 // adopt a read before its headers arrive.
-function browser(initialLifetime = 300) {
+function browser(initialLifetime = 300, initialState: unknown = null) {
   const location = Object.assign(new URL("https://example.test/start"), {
     assign: (url: string) => fallbacks.push(["assign", url]),
+    reload: () => fallbacks.push(["reload", location.href]),
     replace: (url: string) => fallbacks.push(["replace", url]),
   });
   const fallbacks: string[][] = [];
@@ -27,12 +28,13 @@ function browser(initialLifetime = 300) {
   const listen = (type: string, fn: Function) => listeners.set(type, fn);
   const window = {
     location, EventSource: Stream,
-    performance: { getEntriesByType: () => [{ nextHopProtocol: "h2" }] },
+    navigation: { currentEntry: { key: "initial" } },
+    navigator: { locks: { request: (_: string, __: unknown, fn: Function) => fn({}) } as { request: Function } | undefined },
     scrollX: 0, scrollY: 0,
     addEventListener: listen, scrollTo(x: number, y: number) { this.scrollX = x; this.scrollY = y; },
     history: {
-      state: null as unknown,
-      pushState(state: unknown, _: string, href: string) { this.state = state; pushes.push(href); location.href = href; },
+      state: initialState,
+      pushState(state: unknown, _: string, href: string) { this.state = state; window.navigation.currentEntry.key = String(pushes.length); pushes.push(href); location.href = href; },
       replaceState(state: unknown, _: string, href?: string) { this.state = state; if (href) location.href = href; },
     },
     setTimeout(fn: Function) { const id = ++nextTimer; timers.set(id, fn); return id; },
@@ -158,7 +160,25 @@ for (const traversal of [false, true]) {
     expect(tab.requests.length).toBe(3);
     expect(tab.pushes).toEqual([]);
     expect(tab.renders).toEqual([]);
-    expect(tab.fallbacks).toEqual([[traversal ? "replace" : "assign", "https://example.test/post"]]);
+    expect(tab.fallbacks).toEqual([[traversal ? "reload" : "assign", "https://example.test/post"]]);
+  });
+}
+
+for (const traversal of [true, false]) {
+  test("fragment fallback reloads the selected document (traversal=" + traversal + ")", async () => {
+    const tab = browser();
+    if (traversal) {
+      tab.location.href = "https://example.test/post#article";
+      tab.listeners.get("popstate")!();
+      tab.requests[0].reject();
+    } else {
+      tab.renders.push = () => { throw new Error("render failed"); };
+      tab.click("/post#article");
+      tab.requests[0].finish();
+    }
+    await settle();
+    expect(tab.fallbacks).toEqual([["reload", "https://example.test/post#article"]]);
+    expect(tab.pushes.length).toBe(traversal ? 0 : 1);
   });
 }
 
@@ -243,8 +263,9 @@ test("BFCache restore cancels the old read and reconciles a pending traversal", 
   expect(tab.pushes).toEqual([]);
 });
 
-test("traversal restores the entry offset after the delayed render", async () => {
-  const tab = browser();
+for (const state of [17, ["foreign"]]) test("traversal preserves application state " + JSON.stringify(state), async () => {
+  const tab = browser(300, state);
+  expect(tab.window.history.state).toEqual(state);
   const originalEntry = tab.window.history.state;
   tab.window.scrollY = 1200;
   tab.click("/short");
@@ -253,11 +274,13 @@ test("traversal restores the entry offset after the delayed render", async () =>
   expect(tab.window.scrollY).toBe(0);
   tab.location.pathname = "/start";
   tab.window.history.state = originalEntry;
+  tab.window.navigation.currentEntry.key = "initial";
   tab.listeners.get("popstate")!();
   expect(tab.window.scrollY).toBe(0);
   tab.requests[1].finish();
   await settle();
   expect(tab.window.scrollY).toBe(1200);
+  expect(tab.window.history.state).toEqual(state);
   tab.window.scrollY = 200;
   tab.location.hash = "#heading";
   tab.listeners.get("popstate")!();
@@ -271,12 +294,13 @@ test("a disconnected visit cannot acknowledge a missed invalidation", async () =
   tab.requests[0].finish();
   await settle();
   tab.listeners.get("pagehide")!();
-  tab.window.performance.getEntriesByType = () => [{ nextHopProtocol: "http/1.1" }];
+  const locks = tab.window.navigator.locks;
+  tab.window.navigator.locks = undefined;
   tab.listeners.get("pageshow")!({ persisted: true });
   tab.click("/other");
   tab.requests[1].finish(300, "", 200, {}, "replicaA", "2");
   await settle();
-  tab.window.performance.getEntriesByType = () => [{ nextHopProtocol: "h2" }];
+  tab.window.navigator.locks = locks;
   tab.hover("/saved");
   const reconnect = tab.streams.at(-1)!;
   expect(reconnect.url).toContain("since=replicaA-1");

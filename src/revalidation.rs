@@ -8,6 +8,7 @@ use std::{
 };
 
 use axum::{
+    Extension,
     extract::{FromRequestParts, Query},
     http::{HeaderMap, header, request::Parts, uri::PathAndQuery},
     response::{
@@ -17,7 +18,7 @@ use axum::{
 };
 use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, watch};
+use tokio::sync::{Semaphore, broadcast, watch};
 
 use crate::Site;
 
@@ -150,6 +151,7 @@ pub(crate) struct Subscription {
 
 pub(crate) async fn events(
     cache: Revalidator,
+    Extension(slots): Extension<Arc<Semaphore>>,
     Query(query): Query<Subscription>,
     headers: HeaderMap,
 ) -> Response {
@@ -157,6 +159,9 @@ pub(crate) async fn events(
     if *shutdown.borrow() {
         return axum::http::StatusCode::NO_CONTENT.into_response();
     }
+    let Ok(permit) = slots.try_acquire_owned() else {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     let (cursor, changes) = cache.subscribe();
     let known = headers
         .get("last-event-id")
@@ -196,6 +201,7 @@ pub(crate) async fn events(
             (header::HeaderName::from_static("x-accel-buffering"), "no"),
         ],
         Sse::new(events.take_until(async move {
+            let _permit = permit;
             let _ = shutdown.wait_for(|closed| *closed).await;
         }))
         .keep_alive(KeepAlive::default()),
@@ -214,6 +220,7 @@ mod tests {
             let subscribe = || {
                 events(
                     cache.clone(),
+                    Extension(Arc::new(Semaphore::new(1))),
                     Query(Subscription { since: None }),
                     HeaderMap::new(),
                 )

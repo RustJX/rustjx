@@ -5,24 +5,30 @@ export function scrollHistory() {
   const positions = new Map<string, [number, number]>();
   const prefix = Math.random().toString(36).slice(2);
   let sequence = 0;
-  function entry() {
-    const state = history.state;
-    if (typeof state?.rustjxEntry === "string") return state.rustjxEntry as string;
-    const id = prefix + "-" + ++sequence;
-    history.replaceState({ ...state, rustjxEntry: id }, "");
-    return id;
+  function entry(): string | undefined {
+    const navigation = (window as Window & {
+      navigation?: { currentEntry?: { key: string } };
+    }).navigation;
+    if (navigation?.currentEntry?.key) return navigation.currentEntry.key;
+    const id = history.state?.rustjxEntry;
+    return typeof id === "string" && id.startsWith(prefix + "-") ? id : undefined;
   }
   let current = entry();
   function save() {
+    if (current === undefined) return;
     positions.delete(current);
     positions.set(current, [window.scrollX, window.scrollY]);
     if (positions.size > 256) positions.delete(positions.keys().next().value!);
   }
   return {
     save,
+    push(href: string) {
+      history.pushState({ rustjxEntry: prefix + "-" + ++sequence }, "", href);
+      current = entry();
+    },
     select() { current = entry(); },
     restore() {
-      const offset = positions.get(current);
+      const offset = current === undefined ? undefined : positions.get(current);
       if (offset) window.scrollTo(...offset);
     },
   };

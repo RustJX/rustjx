@@ -3,12 +3,11 @@
 export async function withStreamSlot(signal: AbortSignal, open: () => void) {
   const hold = async () => {
     if (signal.aborted) return;
-    const closed = new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
     open();
-    await closed;
+    if (!signal.aborted) {
+      await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    }
   };
-  const navigation = window.performance?.getEntriesByType?.("navigation")[0] as PerformanceNavigationTiming | undefined;
-  if (["h2", "h3"].includes(navigation?.nextHopProtocol ?? "")) return hold();
   const locks = window.navigator?.locks;
   if (!locks) return;
   for (let slot = 0; slot < 2 && !signal.aborted; slot++) {

@@ -1,7 +1,7 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { withStreamSlot } from "../react/stream-slot";
 
-test("eight HTTP/1 tabs share a two-connection SSE budget and reuse a released slot", async () => {
+for (const protocol of ["http/1.1", "h2", "h3"]) test("eight tabs share two slots after loading over " + protocol, async () => {
   const held = new Set<string>();
   const locks = {
     async request(name: string, _: unknown, fn: (lock: object | null) => Promise<boolean>) {
@@ -11,7 +11,7 @@ test("eight HTTP/1 tabs share a two-connection SSE budget and reuse a released s
     },
   };
   Object.assign(globalThis, { window: { navigator: { locks }, performance: {
-    getEntriesByType: () => [{ nextHopProtocol: "http/1.1" }],
+    getEntriesByType: () => [{ nextHopProtocol: protocol }],
   } } });
   const tabs = Array.from({ length: 8 }, () => new AbortController());
   const open = new Set<number>();
@@ -30,6 +30,23 @@ test("eight HTTP/1 tabs share a two-connection SSE budget and reuse a released s
   } finally {
     tabs.forEach(tab => tab.abort());
     await Promise.all(runs);
+    Reflect.deleteProperty(globalThis, "window");
+  }
+});
+
+test("failed stream setup leaves no abort listener on a reusable signal", async () => {
+  const controller = new AbortController();
+  const add = spyOn(controller.signal, "addEventListener");
+  Object.assign(globalThis, { window: { navigator: { locks: {
+    request: (_: string, __: unknown, fn: Function) => fn({}),
+  } } } });
+  try {
+    for (let i = 0; i < 3; i++) {
+      await expect(withStreamSlot(controller.signal, () => { throw Error("setup"); })).rejects.toThrow("setup");
+    }
+    expect(add).not.toHaveBeenCalled();
+  } finally {
+    add.mockRestore();
     Reflect.deleteProperty(globalThis, "window");
   }
 });

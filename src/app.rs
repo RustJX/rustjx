@@ -9,12 +9,12 @@ use axum::{
     Extension, Router,
     extract::FromRequestParts,
     handler::Handler,
-    http::{StatusCode, header, request::Parts},
+    http::{HeaderValue, StatusCode, header, request::Parts},
     response::{Html, IntoResponse, Response},
     routing::{MethodRouter, any, get},
 };
 use serde::Serialize;
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use url::Url;
 
 use crate::{
@@ -52,6 +52,8 @@ macro_rules! assets {
 struct PageRoute(String);
 
 pub struct App {
+    page_concurrency: usize,
+    stream_limit: usize,
     revalidator: Revalidator,
     redirects: Router,
     router: Router<Site>,
@@ -65,6 +67,8 @@ pub struct App {
 impl App {
     pub fn new(lang: &str, assets: Assets) -> Self {
         Self {
+            page_concurrency: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            stream_limit: 256,
             router: Router::new(),
             patterns: BTreeMap::new(),
             revalidator: Revalidator::new(),
@@ -84,6 +88,18 @@ impl App {
     /// Default lifetime of visited pages in the client router. Disabled by default.
     pub fn client_cache(mut self, lifetime: Duration) -> Self {
         self.client_cache = lifetime;
+        self
+    }
+
+    /// Maximum simultaneous extracted pages, including data loading and rendering.
+    pub fn page_concurrency(mut self, limit: usize) -> Self {
+        self.page_concurrency = limit;
+        self
+    }
+
+    /// Maximum number of live revalidation subscriptions per server instance.
+    pub fn stream_limit(mut self, limit: usize) -> Self {
+        self.stream_limit = limit;
         self
     }
 
@@ -151,9 +167,7 @@ impl App {
         let site = Site(Arc::new(Settings {
             revalidator: self.revalidator,
             initialized: Mutex::new(false),
-            render_slots: Arc::new(Semaphore::new(
-                std::thread::available_parallelism().map_or(1, |n| n.get()),
-            )),
+            render_slots: Arc::new(Semaphore::new(self.page_concurrency)),
             assets,
             public_url,
             lang: self.lang,
@@ -162,7 +176,10 @@ impl App {
         }));
         let pages = self
             .router
-            .route("/_rustjx/revalidation", get(events))
+            .route(
+                "/_rustjx/revalidation",
+                get(events).layer(Extension(Arc::new(Semaphore::new(self.stream_limit)))),
+            )
             .route(
                 "/assets/client.js",
                 get(move || async move {
@@ -205,11 +222,37 @@ impl App {
                         "expected a credential-free HTTP(S) public URL",
                     ));
                 }
+                let cache = self.revalidator();
+                let signal = shutdown_signal()?;
                 let app = self.into_router(url);
                 println!("RustJX http://{local}");
-                axum::serve(listener, app).await
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        signal.await;
+                        cache.close_streams();
+                    })
+                    .await
             })
     }
+}
+
+#[cfg(unix)]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+    })
+}
+
+#[cfg(windows)]
+fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
+    let mut interrupt = tokio::signal::windows::ctrl_c()?;
+    let mut close = tokio::signal::windows::ctrl_break()?;
+    Ok(async move {
+        tokio::select! { _ = interrupt.recv() => {}, _ = close.recv() => {} }
+    })
 }
 
 struct Settings {
@@ -236,6 +279,8 @@ const PAGE_MEDIA_TYPE: &str = "application/vnd.rustjx.page+json";
 
 /// Extract in an Axum page handler alongside Path, Query or other extractors.
 pub struct Page {
+    permit: OwnedSemaphorePermit,
+    cache_control: HeaderValue,
     stamp: PageStamp,
     client_cache: Duration,
     wants_data: bool,
@@ -244,14 +289,22 @@ pub struct Page {
 }
 
 impl FromRequestParts<Site> for Page {
-    type Rejection = std::convert::Infallible;
+    type Rejection = StatusCode;
     async fn from_request_parts(parts: &mut Parts, site: &Site) -> Result<Self, Self::Rejection> {
+        let permit = site
+            .0
+            .render_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let route = parts
             .extensions
             .get::<PageRoute>()
             .map(|r| r.0.as_str())
             .unwrap_or("/");
         Ok(Self {
+            permit,
+            cache_control: HeaderValue::from_static("private"),
             stamp: site.0.revalidator.stamp(parts.uri.path(), route),
             wants_data: parts
                 .headers
@@ -265,6 +318,12 @@ impl FromRequestParts<Site> for Page {
 }
 
 impl Page {
+    /// HTTP policy for the HTML and navigation representations of this page.
+    pub fn cache_control(mut self, value: HeaderValue) -> Self {
+        self.cache_control = value;
+        self
+    }
+
     /// Override this response's client cache lifetime. Zero disables reuse.
     pub fn client_cache(mut self, lifetime: Duration) -> Self {
         self.client_cache = lifetime;
@@ -333,71 +392,64 @@ impl Page {
             },
             props,
         };
-        // The same handler supplies SSR and client navigation, including custom 404s.
-        if self.wants_data {
-            #[derive(Serialize)]
-            struct Navigation<T> {
-                #[serde(flatten)]
-                page: Input<T>,
-                head: String,
-            }
-            let payload = Navigation { page: input, head };
-            let body = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                serde_json::to_vec(&payload)
-            })) {
-                Ok(Ok(body)) => body,
-                Ok(Err(error)) => return server_error(error),
-                Err(_) => return server_error("page data serializer panicked"),
-            };
-            return (
-                status,
-                [
-                    (header::CONTENT_TYPE, PAGE_MEDIA_TYPE),
-                    (header::VARY, "Accept"),
-                ],
-                body,
-            )
-                .into_response();
-        }
         let site = self.site;
-        // Wait on the async side so disconnected requests leave the admission queue.
-        let permit = site
-            .0
-            .render_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("render pool stays open");
         let (tx, rx) = oneshot::channel();
         tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            // Boa's React symbols need one successful render before parallel use.
-            let mut initialized = site
-                .0
-                .initialized
-                .lock()
-                .unwrap_or_else(|err| err.into_inner());
+            let permit = self.permit;
             if tx.is_closed() {
                 return;
             }
-            let result = if *initialized {
-                drop(initialized);
-                render(bundle, &input)
+            let result = if self.wants_data {
+                #[derive(Serialize)]
+                struct Navigation<T> {
+                    #[serde(flatten)]
+                    page: Input<T>,
+                    head: String,
+                }
+                serde_json::to_vec(&Navigation { page: input, head })
+                    .map(|body| {
+                        (status, [(header::CONTENT_TYPE, PAGE_MEDIA_TYPE)], body).into_response()
+                    })
+                    .map_err(server_error)
             } else {
-                let first = render(bundle, &input);
-                *initialized = first.is_ok();
-                first
+                // Boa's React symbols need one successful render before parallel use.
+                let mut initialized = site
+                    .0
+                    .initialized
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner());
+                if tx.is_closed() {
+                    return;
+                }
+                let result = if *initialized {
+                    drop(initialized);
+                    render(bundle, &input)
+                } else {
+                    let first = render(bundle, &input);
+                    *initialized = first.is_ok();
+                    first
+                };
+                result.map(|page| (status, Html(format!(
+                        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{head}<link rel="stylesheet" href="/assets/style.css"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="/assets/client.js"></script></body></html>"#,
+                        page.html, page.props_json
+                    ))).into_response()).map_err(server_error)
             };
-            let _ = tx.send(result);
+            let response = match result {
+                Ok(mut response) => {
+                    response
+                        .headers_mut()
+                        .insert(header::VARY, HeaderValue::from_static("Accept"));
+                    response
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, self.cache_control);
+                    response
+                }
+                Err(response) => response,
+            };
+            drop(permit);
+            let _ = tx.send(response);
         });
-        match rx.await {
-            Ok(Ok(page)) => (status, [(header::VARY, "Accept")], Html(format!(
-                r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{head}<link rel="stylesheet" href="/assets/style.css"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="/assets/client.js"></script></body></html>"#,
-                page.html, page.props_json
-            ))).into_response(),
-            Ok(Err(err)) => server_error(err),
-            Err(err) => server_error(err),
-        }
+        rx.await.unwrap_or_else(server_error)
     }
 }
 
@@ -433,6 +485,8 @@ mod tests {
 
     fn page(site: &Site) -> Page {
         Page {
+            permit: site.0.render_slots.clone().try_acquire_owned().unwrap(),
+            cache_control: HeaderValue::from_static("private"),
             stamp: site.0.revalidator.stamp("/", "/"),
             client_cache: Duration::ZERO,
             wants_data: false,
@@ -587,30 +641,161 @@ mod tests {
         });
     }
 
+    fn request(path: &str, accept: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .uri(path)
+            .header(header::ACCEPT, accept)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
     #[test]
-    fn cancelled_waiter_never_enters_the_renderer() {
-        struct Count(Arc<AtomicUsize>);
-        impl Serialize for Count {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                s.serialize_unit()
-            }
-        }
+    fn busy_pages_shed_load_before_handlers_and_leave_apis_responsive() {
+        use tower::ServiceExt;
+        // One async worker makes inline serialization observable.
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                struct Paused(std::sync::mpsc::Receiver<()>, oneshot::Sender<()>);
+                // Serde borrows its input. Move the one-shot notifications out once.
+                struct Props(Mutex<Option<Paused>>);
+                impl Serialize for Props {
+                    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+                        let Paused(release, started) = self.0.lock().unwrap().take().unwrap();
+                        started.send(()).unwrap();
+                        release.recv_timeout(Duration::from_secs(5)).unwrap();
+                        s.serialize_unit()
+                    }
+                }
+                let (started, running) = oneshot::channel();
+                let (release, wait) = std::sync::mpsc::channel();
+                let gate = Arc::new(Mutex::new(Some(Paused(wait, started))));
+                let calls = Arc::new(AtomicUsize::new(0));
+                let count = calls.clone();
+                let app = App::new("en", ASSETS)
+                    .page_concurrency(1)
+                    .page("/", move |page: Page| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        let paused = gate.lock().unwrap().take();
+                        async move {
+                            if let Some(paused) = paused {
+                                page.render(Props(Mutex::new(Some(paused))), Metadata::default())
+                                    .await
+                            } else {
+                                page.render((), Metadata::default()).await
+                            }
+                        }
+                    })
+                    .api("/health", get(|| async { "ok" }))
+                    .into_router(Url::parse("https://example.test").unwrap());
+                let first = tokio::spawn(app.clone().oneshot(request("/", PAGE_MEDIA_TYPE)));
+                running.await.unwrap();
+                for accept in ["text/html", PAGE_MEDIA_TYPE] {
+                    assert_eq!(
+                        app.clone()
+                            .oneshot(request("/", accept))
+                            .await
+                            .unwrap()
+                            .status(),
+                        StatusCode::SERVICE_UNAVAILABLE
+                    );
+                }
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    app.clone()
+                        .oneshot(request("/health", "text/plain"))
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::OK
+                );
+                release.send(()).unwrap();
+                assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
+                assert_eq!(
+                    app.oneshot(request("/", "text/html"))
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::OK
+                );
+            });
+    }
+
+    #[test]
+    fn subscription_capacity_tracks_open_bodies_independently_of_pages() {
+        use tower::ServiceExt;
         tokio::runtime::Runtime::new().unwrap().block_on(async {
-            let site = site();
-            let gate = site.0.render_slots.acquire().await.unwrap();
-            let calls = Arc::new(AtomicUsize::new(0));
-            let mut waiting =
-                Box::pin(page(&site).render(Count(calls.clone()), Metadata::default()));
-            use futures_util::FutureExt;
-            assert!(waiting.as_mut().now_or_never().is_none());
-            drop(waiting);
-            drop(gate);
+            let app = App::new("en", ASSETS)
+                .stream_limit(1)
+                .page("/", |page: Page| async move {
+                    page.render((), Metadata::default()).await
+                })
+                .into_router(Url::parse("https://example.test").unwrap());
+            let subscribe = || {
+                app.clone()
+                    .oneshot(request("/_rustjx/revalidation", "text/event-stream"))
+            };
+            let open = subscribe().await.unwrap();
+            assert_eq!(open.status(), StatusCode::OK);
             assert_eq!(
-                page(&site).render((), Metadata::default()).await.status(),
+                subscribe().await.unwrap().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                app.clone()
+                    .oneshot(request("/", PAGE_MEDIA_TYPE))
+                    .await
+                    .unwrap()
+                    .status(),
                 StatusCode::OK
             );
-            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            drop(open);
+            assert_eq!(subscribe().await.unwrap().status(), StatusCode::OK);
+        });
+    }
+
+    #[test]
+    fn both_page_representations_are_private_unless_explicitly_shared() {
+        use axum::http::HeaderMap;
+        use tower::ServiceExt;
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = App::new("en", ASSETS)
+                .page("/", |page: Page, headers: HeaderMap| async move {
+                    let session = headers
+                        .get(header::COOKIE)
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .to_owned();
+                    let page = if session == "guest" {
+                        page.cache_control(HeaderValue::from_static("public, max-age=30"))
+                    } else {
+                        page
+                    };
+                    page.render(session, Metadata::default()).await
+                })
+                .into_router(Url::parse("https://example.test").unwrap());
+            for accept in ["text/html", PAGE_MEDIA_TYPE] {
+                for session in ["sid=alice", "sid=bob", "guest"] {
+                    let mut req = request("/", accept);
+                    req.headers_mut()
+                        .insert(header::COOKIE, HeaderValue::from_static(session));
+                    let res = app.clone().oneshot(req).await.unwrap();
+                    assert_eq!(
+                        res.headers()[header::CACHE_CONTROL],
+                        if session == "guest" {
+                            "public, max-age=30"
+                        } else {
+                            "private"
+                        }
+                    );
+                    assert_eq!(res.headers()[header::VARY], "Accept");
+                    let body = axum::body::to_bytes(res.into_body(), 8192).await.unwrap();
+                    assert!(std::str::from_utf8(&body).unwrap().contains(session));
+                }
+            }
         });
     }
 }

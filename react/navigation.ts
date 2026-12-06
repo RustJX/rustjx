@@ -259,8 +259,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
         if (target.href !== window.location.href) window.history.replaceState(window.history.state, "", target.href);
       } else {
         if (displayed === window.location.pathname + window.location.search) scroll.save();
-        window.history.pushState(null, "", target.href);
-        scroll.select();
+        scroll.push(target.href);
         replaceOnFailure = true;
       }
       displayed = target.pathname + target.search;
@@ -294,7 +293,8 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       }
     } catch {
       if (!request.signal.aborted) {
-        if (replaceOnFailure) window.location.replace(url.href);
+        if (replaceOnFailure && url.href === window.location.href) window.location.reload();
+        else if (replaceOnFailure) window.location.replace(url.href);
         else window.location.assign(url.href);
       }
     } finally {

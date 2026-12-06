@@ -14,5 +14,6 @@ test("file routes preserve parameter syntax and encode literal browser path segm
   expect(fileRoute("release notes/[id]")).toBe("/release%20notes/{id}");
   expect(fileRoute("café/#100%?")).toBe("/caf%C3%A9/%23100%25%3F");
   expect(fileRoute("blog/{slug}")).toBe("/blog/%7Bslug%7D");
+  expect(fileRoute("a\tb/c\rd/e\nf")).toBe("/a%09b/c%0Dd/e%0Af");
   expect(fileRoute("team/@docs")).toBe("/team/@docs");
 });
