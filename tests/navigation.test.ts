@@ -32,13 +32,13 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
   const listen = (type: string, fn: Function) => listeners.set(type, fn);
   const window = {
     location, EventSource: Stream,
-    navigation: withNavigation ? { currentEntry: { key: "initial" } } : undefined,
+    navigation: withNavigation ? { currentEntry: { key: "initial" }, addEventListener: listen } : undefined,
     navigator: { locks: { request: (_: string, __: unknown, fn: Function) => fn({}) } as { request: Function } | undefined },
     scrollX: 0, scrollY: 0,
     addEventListener: listen, scrollTo(x: number, y: number) { this.scrollX = x; this.scrollY = y; },
     history: {
       state: initialState,
-      pushState(state: unknown, _: string, href: string) { this.state = state; if (window.navigation) window.navigation.currentEntry.key = String(pushes.length); pushes.push(href); location.href = href; },
+      pushState(state: unknown, _: string, href: string) { this.state = state; if (window.navigation) window.navigation.currentEntry.key = String(pushes.length); pushes.push(href); location.href = href; listeners.get("currententrychange")?.({ navigationType: "push" }); },
       replaceState(state: unknown, _: string, href?: string) { this.state = state; if (href) location.href = href; },
     },
     setTimeout(fn: Function) { const id = ++nextTimer; timers.set(id, fn); return id; },
@@ -74,7 +74,7 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
   }
   return { window, link, requests, renders, fallbacks, pushes, props, streams, location, listeners, timers, ready,
     hover: (path: string) => link("mouseover", path), click: (path: string) => link("click", path),
-    clear: (path: string) => globalThis.window.RustJX.clearPageCache(path) };
+    clear: (path: string) => globalThis.window.RustJX!.clearPageCache(path) };
 }
 const settle = () => Bun.sleep(0);
 afterEach(() => {
@@ -496,12 +496,41 @@ test("persisted session-sensitive DOM stays hidden until the fresh response rend
   tab.click("/account");
   tab.requests[0].finish(300, "private", 200, {}, "replicaA", "1", false);
   await settle();
+  tab.window.scrollY = 480;
   tab.listeners.get("pagehide")!({ persisted: true });
+  tab.window.scrollY = 0;
   tab.listeners.get("pageshow")!({ persisted: true });
+  Object.assign(document, { getElementById: (id: string) => id === "details" ? { scrollIntoView() {} } : tab.props });
+  tab.click("/account#details");
+  tab.location.hash = "details";
+  tab.listeners.get("popstate")!();
+  expect(tab.requests[1].init.signal?.aborted).toBe(false);
   expect(values.get("display")).toBe("none");
   expect(tab.requests.length).toBe(2);
   tab.requests[1].finish(300, "private", 200, {}, "replicaA", "1", false);
   await settle();
   expect(values.get("display")).toBe("");
+  expect(tab.location.hash).toBe("#details");
   expect(tab.renders.at(-1)).toMatchObject({ version: 2 });
+});
+
+test("direct traversal saves the outgoing application entry after a same-URL push", async () => {
+  const tab = browser(0);
+  tab.window.scrollY = 210;
+  tab.window.history.pushState({ app: true }, "", tab.location.href);
+  const appKey = tab.window.navigation!.currentEntry.key;
+  tab.window.scrollY = 980;
+  const traverse = async (path: string, key: string) => {
+    tab.location.pathname = path;
+    tab.window.navigation!.currentEntry.key = key;
+    tab.listeners.get("popstate")!();
+    if (tab.requests.at(-1)) tab.requests.at(-1)!.finish(0);
+    await settle();
+  };
+  await traverse("/short", "short");
+  await traverse("/start", appKey);
+  expect(tab.window.scrollY).toBe(980);
+  await traverse("/short", "short");
+  await traverse("/start", "initial");
+  expect(tab.window.scrollY).toBe(210);
 });

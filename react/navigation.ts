@@ -56,13 +56,17 @@ function localLink(event: Event, mount: string) {
 }
 
 export function startNavigation(initial: Omit<PageData, "head">, render: (page: PageData, path: string) => void) {
-  const scroll = scrollHistory();
   const mount = initial.mount ?? "";
   let independent = initial.sessionIndependent === true;
   let reveal: (() => void) | undefined;
   let connected = false;
   let displayed = window.location.pathname + window.location.search;
   let selectedPath = displayed;
+  const scroll = scrollHistory(() => {
+    const saveOutgoing = !reveal && selectedPath === displayed;
+    selectedPath = window.location.pathname + window.location.search;
+    return saveOutgoing;
+  });
   // The final document headers can be set by middleware. Only fetch responses
   // expose Cache-Control to the router, so SSR props are used for hydration only.
   function read(url: URL, signal: AbortSignal) {
@@ -178,6 +182,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
   }
   if (initial.cacheSeconds || document.querySelector("a[data-rustjx-prefetch]")) subscribe();
   window.addEventListener("pagehide", event => {
+    if (!reveal && displayed === window.location.pathname + window.location.search) scroll.saveSelected();
     if (event?.persisted && !independent && !reveal) {
       // The snapshot may be painted before pageshow. Keep session data hidden
       // until a response from the current session replaces the frozen document.
@@ -187,7 +192,6 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       style.setProperty("display", "none", "important");
       reveal = () => style.setProperty("display", display, priority);
     }
-    if (displayed === window.location.pathname + window.location.search) scroll.saveSelected();
     pending?.controller.abort();
     clearPrefetches();
     disconnect();
@@ -269,12 +273,15 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       if (!loaded) throw new Error("Document navigation required");
       const { page } = loaded;
       const target = new URL(loaded.href);
-      target.hash = url.hash;
+      // Native fragment changes can select a new entry while a private restore is pending.
+      const restoring = !!reveal && traversal && key === window.location.pathname + window.location.search;
+      target.hash = restoring ? window.location.hash : url.hash;
+      const changedFragment = restoring && target.hash !== url.hash;
       clearPrefetches();
       if (traversal) {
         if (target.href !== window.location.href) window.history.replaceState(window.history.state, "", target.href);
       } else {
-        if (displayed === window.location.pathname + window.location.search) scroll.saveSelected();
+        if (!reveal && displayed === window.location.pathname + window.location.search) scroll.saveSelected();
         scroll.push(target.href);
         replaceOnFailure = true;
       }
@@ -306,6 +313,8 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
           heading.tabIndex = -1;
           heading.focus({ preventScroll: true });
         }
+      }
+      if (!traversal || changedFragment) {
         let fragment = target.hash.slice(1);
         try { fragment = decodeURIComponent(fragment); } catch { /* A literal fragment can contain %. */ }
         const anchor = fragment && (document.getElementById(fragment)
@@ -319,7 +328,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
         if (url.pathname === selected.pathname && url.search === selected.search
             && (replaceOnFailure || displayed !== key)) {
           // Finish the already-selected traversal entry with the requested fragment.
-          if (url.href !== selected.href) window.history.replaceState(window.history.state, "", url.href);
+          if (!reveal && url.href !== selected.href) window.history.replaceState(window.history.state, "", url.href);
           selected.reload();
         }
         else if (replaceOnFailure) window.location.replace(url.href);
@@ -337,6 +346,11 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
     if (!destination) return;
     const { url } = destination;
     if (url.pathname + url.search === displayed && displayed === window.location.pathname + window.location.search) {
+      if (reveal) {
+        if (url.href === window.location.href && !url.hash) event.preventDefault();
+        if (pending?.key !== displayed) void visit(new URL(window.location.href), true, true);
+        return;
+      }
       pending?.controller.abort();
       if (!url.hash && url.href === window.location.href) {
         event.preventDefault();
@@ -349,11 +363,12 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
   });
 
   window.addEventListener("popstate", () => {
-    if (displayed === selectedPath) scroll.saveOutgoing();
+    if (!reveal && displayed === selectedPath) scroll.saveOutgoing();
     scroll.select();
     selectedPath = window.location.pathname + window.location.search;
+    if (reveal && pending?.key === selectedPath) return;
     pending?.controller.abort();
-    if (window.location.pathname + window.location.search !== displayed) {
+    if (reveal || selectedPath !== displayed) {
       void visit(new URL(window.location.href), true, true);
     }
   });

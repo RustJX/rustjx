@@ -1,8 +1,9 @@
 // Run from the application's directory. Both targets compile the same route tree.
 import { discoverViews } from "./routes";
 import { createRequire } from "node:module";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createHash, randomUUID } from "node:crypto";
+import { hostname } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 
 const requireApp = createRequire(resolve("package.json"));
@@ -29,7 +30,7 @@ for (const { route, file, layouts } of discoverViews(files, sep)) {
 }
 const imports = [...components].map(([file, name]) =>
   `import ${name} from ${JSON.stringify("./app/" + file)};`).join("\n");
-const shared = `import { createElement } from "react";
+const shared = `import { createElement, Fragment } from "react";
 ${imports}
 function view({view, props}, pageKey) {
   switch (view) { ${views.join("\n")} default: throw new Error("Unknown page " + view); }
@@ -40,10 +41,34 @@ const entries = {
     import {flushSync} from "react-dom";
     import {startNavigation} from ${JSON.stringify(join(import.meta.dir, "navigation.ts"))};
     const input = JSON.parse(document.getElementById("props").textContent);
-    const root = hydrateRoot(document.getElementById("root"), view(input, window.location.pathname));
+    let generation = 0;
+    let independent = input.sessionIndependent === true;
+    let rendering = false;
+    let failed = false;
+    let navigated = false;
+    function tree(page, path) {
+      return createElement(Fragment, {key: generation}, view(page, path));
+    }
+    const root = hydrateRoot(document.getElementById("root"), tree(input, window.location.pathname), {
+      onUncaughtError(error) {
+        if (rendering) failed = true;
+        else if (navigated) window.location.reload();
+        else if (typeof window.reportError === "function") window.reportError(error);
+        else console.error(error);
+      },
+    });
     startNavigation(input, (page, path) => {
-      const tree = view(page, path);
-      flushSync(() => root.render(tree));
+      if (!independent || page.sessionIndependent !== true) generation++;
+      independent = page.sessionIndependent === true;
+      rendering = true;
+      failed = false;
+      try {
+        flushSync(() => root.render(tree(page, path)));
+        if (failed) throw new Error("React could not render the destination");
+        navigated = true;
+      } finally {
+        rendering = false;
+      }
     });`,
 };
 async function bundle(name: keyof typeof entries): Promise<string> {
@@ -71,6 +96,21 @@ const [server, client] = await Promise.all([bundle("server"), bundle("client")])
 const styles = await readFile("app/style.css", "utf8");
 const publicAssets = join("dist", "public", "assets");
 await mkdir(publicAssets, { recursive: true });
+// Stage on the destination filesystem, outside the published asset directory.
+const staging = join("dist", ".rustjx-stage");
+await mkdir(staging, { recursive: true });
+const host = createHash("sha256").update(hostname()).digest("hex");
+for (const name of await readdir(staging)) {
+  const match = /^([a-f0-9]{64})-([1-9][0-9]*)-([a-f0-9-]{36})$/.exec(name);
+  if (!match || match[1] !== host) continue;
+  try {
+    process.kill(Number(match[2]), 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") {
+      await rm(join(staging, name), { force: true });
+    }
+  }
+}
 for (const [body, extension] of [[client, "js"], [styles, "css"]]) {
   const digest = createHash("sha256").update(body).digest("hex");
   await publish(join(publicAssets, `rustjx-v1-${digest}.${extension}`), body);
@@ -80,7 +120,7 @@ const snapshot = `(${rustString(server)},${rustString(client)},${rustString(styl
 await publish(join("dist", "assets.rs"), snapshot);
 
 async function publish(destination: string, text: string) {
-  const temporary = destination + "." + randomUUID() + ".tmp";
+  const temporary = join(staging, host + "-" + process.pid + "-" + randomUUID());
   try {
     await writeFile(temporary, text, { flag: "wx" });
     await rename(temporary, destination);

@@ -32,12 +32,17 @@ pub(crate) struct Rule {
     kind: RedirectKind,
 }
 
+fn parent_segment(segment: &str) -> bool {
+    percent_encoding::percent_decode_str(segment).eq(b"..".iter().copied())
+}
+
 impl Rule {
     // Capture indices refer to the raw path so encoded UTF-8 and %2F survive a redirect.
     pub(crate) fn new(source: &str, target: &str, kind: RedirectKind) -> Self {
         assert!(
             target.starts_with('/')
                 && !target.starts_with("//")
+                && !target.split('/').any(parent_segment)
                 && !target.chars().any(char::is_control)
                 && !target.contains(['?', '#', '\\']),
             "expected a local destination path"
@@ -81,6 +86,9 @@ impl Rule {
             .collect::<Vec<_>>()
             .join("/")
             .replace('\\', "%5C");
+        if target.split('/').any(parent_segment) {
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         target.insert_str(0, mount);
         if let Some(query) = uri.query() {
             target.push('?');
@@ -101,6 +109,23 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn mounted_redirects_validate_literal_and_substituted_segments() {
+        let rule = Rule::new("/old/{id}", "/done/{id}", RedirectKind::Temporary);
+        for segment in ["..", ".%2E", "%2e.", "%2E%2e"] {
+            let target = format!("/{segment}/done");
+            assert!(
+                std::panic::catch_unwind(|| Rule::new("/", &target, RedirectKind::Temporary))
+                    .is_err()
+            );
+            let response = rule.respond(&format!("/old/{segment}").parse().unwrap(), "/blog");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(!response.headers().contains_key(header::LOCATION));
+        }
+        let response = rule.respond(&"/old/v1%2E2".parse().unwrap(), "/blog");
+        assert_eq!(response.headers()[header::LOCATION], "/blog/done/v1%2E2");
     }
 
     #[test]

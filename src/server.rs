@@ -31,9 +31,25 @@ impl App {
         shutdown: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
         let address = address.into();
-        tokio::task::spawn_blocking(move || self.run_private(&address, || Ok(shutdown)))
-            .await
-            .map_err(io::Error::other)?
+        let (cancel, cancelled) = oneshot::channel::<()>();
+        let (done, result) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("rustjx-server".into())
+            .spawn(move || {
+                let result = self.run_private(&address, || {
+                    Ok(async move {
+                        tokio::select! {
+                            _ = cancelled => {},
+                            _ = shutdown => {},
+                        }
+                    })
+                });
+                let _ = done.send(result);
+            })?;
+        // Dropping this future closes the cancellation channel, including during startup.
+        let result = result.await.map_err(io::Error::other)?;
+        drop(cancel);
+        result
     }
 
     fn run<F>(self, default_address: &str, setup: impl FnOnce() -> io::Result<F>) -> io::Result<()>

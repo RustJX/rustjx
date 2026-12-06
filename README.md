@@ -23,9 +23,11 @@ RustJX serves its versioned assets, the compatibility URLs `/assets/client.js` a
 
 When listening on a wildcard IPv4 or IPv6 address, set `RUSTJX_PUBLIC_URL` to the externally visible HTTP(S) URL. RustJX uses it to resolve relative canonical and Open Graph URLs.
 
-Mark a page with `page.session_independent()` only when its props, metadata and access rules are identical for every session. Set its lifetime with `App::client_cache` or `Page::client_cache`. Session-sensitive responses are fetched on each visit, including exact self-links. When the browser restores a frozen session-sensitive document, the router keeps it hidden until fresh data arrives.
+Mark a page with `page.session_independent()` only when its props, metadata and access rules are identical for every session. Set its lifetime with `App::client_cache` or `Page::client_cache`. A visit to or from a session-sensitive page remounts the page and its layouts. Session-sensitive responses are fetched on each visit, including exact self-links. When the browser restores a frozen session-sensitive document, the router keeps it hidden until fresh data arrives.
 
 Each document and navigation response carries a compatibility ID derived from the embedded bundles, CSS and application schema version. Change `App::schema_version` when a Rust-only change alters the page data contract. Tabs loading an incompatible response navigate to the document. For the first deployment of this protocol, pin tabs running older routers to their originating release until they reload.
+
+Once the browser router starts, application code can call `window.RustJX?.clearPageCache(url)` to evict a URL, or omit the URL to clear the tab’s page cache. The API is optional during route module initialization.
 
 The client reuses a response only while connected to its originating server instance and within both the Rust and HTTP freshness limits. Pages that vary on anything other than the fixed navigation `Accept` header require a fresh request. With multiple replicas, route a tab and its event stream to the same replica and deliver mutations to every replica.
 
@@ -37,7 +39,7 @@ The browser router uses Web Locks to reserve at most two event streams per origi
 
 Use `App::serve` for the process entry point. It handles SIGTERM and SIGINT on Unix and Ctrl+C and Ctrl+Break on Windows. Tokio retains process-wide Unix signal handling after this call returns. Synchronous hosts that continue running should use `App::serve_with_shutdown(address, future)` to own their shutdown trigger.
 
-Tokio applications can await `App::serve_async_with_shutdown(address, future)` or host `App::into_router` directly. The synchronous methods return an embedding diagnostic if called within a Tokio runtime.
+Tokio applications can await `App::serve_async_with_shutdown(address, future)` or host `App::into_router` directly. Dropping the async serving future begins the same bounded shutdown. The server runs on its own thread and leaves the host’s blocking pool available. The synchronous methods return an embedding diagnostic if called within a Tokio runtime.
 
 The built-in server stops accepting connections and closes revalidation streams on shutdown. The default drain deadline is 30 seconds. Set `App::shutdown_timeout` to change it. If the deadline expires, the server shuts down both directions of the remaining TCP connections and returns `io::ErrorKind::TimedOut`. An application handler already executing may continue until it yields.
 
