@@ -113,7 +113,7 @@ impl App {
     fn register_pattern(&mut self, route: &str) {
         let shape = route
             .split('/')
-            .map(crate::route_segment_shape)
+            .map(|segment| crate::capture_shape(segment).unwrap_or(segment))
             .collect::<Vec<_>>()
             .join("/");
         let registered = self

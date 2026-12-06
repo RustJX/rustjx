@@ -15,14 +15,16 @@ use boa_engine::{Context, JsValue, Source, js_string};
 use serde::Serialize;
 
 /// Matcher identity for a whole-segment capture in a generated page route.
-fn route_segment_shape(segment: &str) -> &str {
-    let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-        return segment;
+fn capture_shape(segment: &str) -> Option<&'static str> {
+    let capture = segment.strip_prefix('{')?.strip_suffix('}')?;
+    let (name, shape) = match capture.strip_prefix('*') {
+        Some(name) => (name, "{*}"),
+        None => (capture, "{}"),
     };
     if name.is_empty() || name.contains(['{', '}']) {
-        return segment;
+        return None;
     }
-    if name.starts_with('*') { "{*}" } else { "{}" }
+    Some(shape)
 }
 
 #[derive(Debug, thiserror::Error)]

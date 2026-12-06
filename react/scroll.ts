@@ -5,6 +5,8 @@ export function scrollHistory() {
   const positions = new Map<string, [number, number]>();
   const prefix = Math.random().toString(36).slice(2);
   let sequence = 0;
+  let untaggedWidth = 0;
+  let untaggedHeight = 0;
   function entry(): string | undefined {
     const navigation = (window as Window & {
       navigation?: { currentEntry?: { key: string } };
@@ -15,7 +17,14 @@ export function scrollHistory() {
   }
   let current = entry();
   function save() {
-    if (current === undefined) return;
+    if (current === undefined) {
+      const root = document.scrollingElement;
+      if (root) {
+        untaggedWidth = Math.max(untaggedWidth, Math.ceil(Math.abs(window.scrollX) + root.clientWidth));
+        untaggedHeight = Math.max(untaggedHeight, Math.ceil(Math.abs(window.scrollY) + root.clientHeight));
+      }
+      return;
+    }
     positions.delete(current);
     positions.set(current, [window.scrollX, window.scrollY]);
     if (positions.size > 256) positions.delete(positions.keys().next().value!);
@@ -27,9 +36,31 @@ export function scrollHistory() {
       current = entry();
     },
     select() { current = entry(); },
-    restore() {
-      const offset = current === undefined ? undefined : positions.get(current);
-      if (offset) window.scrollTo(...offset);
+    prepareTraversal(signal: AbortSignal) {
+      // The legacy History API cannot identify two application entries with the
+      // same URL and state. Let the browser select its own per-entry offset.
+      const root = document.scrollingElement;
+      let spacer: HTMLElement | undefined;
+      if (current === undefined && root && history.scrollRestoration !== "manual"
+          && (untaggedWidth > root.scrollWidth || untaggedHeight > root.scrollHeight)) {
+        spacer = document.createElement("div");
+        spacer.style.cssText = "position:absolute;top:0;left:0;visibility:hidden;pointer-events:none;";
+        spacer.style.width = untaggedWidth + "px";
+        spacer.style.height = untaggedHeight + "px";
+        document.documentElement.append(spacer);
+      }
+      function release() {
+        spacer?.remove();
+        signal.removeEventListener("abort", release);
+      }
+      if (spacer) signal.addEventListener("abort", release, { once: true });
+      return {
+        offset(): [number, number] | undefined {
+          if (current !== undefined) return positions.get(current);
+          if (history.scrollRestoration !== "manual") return [window.scrollX, window.scrollY];
+        },
+        release,
+      };
     },
   };
 }

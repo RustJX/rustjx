@@ -103,7 +103,7 @@ impl Revalidator {
         }
         let is_pattern = path
             .split('/')
-            .any(|s| matches!(crate::route_segment_shape(s), "{}" | "{*}"));
+            .any(|segment| crate::capture_shape(segment).is_some());
         self.publish(Some(if is_pattern {
             self.route_token(path)
         } else {
@@ -255,6 +255,28 @@ mod tests {
         assert_eq!(cache.path_token("/a%2fb"), cache.path_token("/a%2Fb"));
         assert_ne!(cache.path_token("/blog/%7Bslug%7D"), literal.keys[1]);
         assert_ne!(cache.path_token("/blog/%2566irst"), literal.keys[0]);
+    }
+
+    #[test]
+    fn unnamed_braces_invalidate_concrete_paths() {
+        let cache = Revalidator::new();
+        let (_, mut changes) = cache.subscribe();
+        for (literal, encoded) in [("/{}", "/%7B%7D"), ("/{*}", "/%7B*%7D")] {
+            let page = cache.stamp(encoded, "/{slug}");
+            for path in [literal, encoded] {
+                cache.revalidate_path(path).unwrap();
+                assert_eq!(
+                    changes.try_recv().unwrap().token.as_ref(),
+                    Some(&page.keys[0])
+                );
+            }
+        }
+        let page = cache.stamp("/a/b", "/{*rest}");
+        cache.revalidate_path("/{*rest}").unwrap();
+        assert_eq!(
+            changes.try_recv().unwrap().token.as_ref(),
+            Some(&page.keys[1])
+        );
     }
 
     #[test]

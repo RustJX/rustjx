@@ -133,6 +133,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
     return connected && !!pageEpoch && pageEpoch === cursor?.split("-")[0];
   }
   function disconnect() {
+    waiting.clear();
     source?.close();
     source = undefined;
     lease?.abort();
@@ -174,7 +175,6 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
   window.addEventListener("pagehide", () => {
     if (displayed === window.location.pathname + window.location.search) scroll.save();
     pending?.controller.abort();
-    waiting.clear();
     clearPrefetches();
     disconnect();
   });
@@ -226,6 +226,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
     pending = visitRequest;
     waiting.clear();
     let replaceOnFailure = traversal;
+    const restoration = restoreScroll ? scroll.prepareTraversal(request.signal) : undefined;
     try {
       let loaded = connected ? cachedPage(key) : undefined;
       const ready = connected ? prepared.get(key)?.result : undefined;
@@ -269,6 +270,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       if (page.cacheSeconds) subscribe();
       if (sameDomain(loaded)) rememberPage(displayed, loaded);
       else forgetPage(displayed);
+      const offset = restoration?.offset();
       render(page, target.pathname);
 
       const template = document.createElement("template");
@@ -278,7 +280,8 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       document.getElementById("props")!.textContent =
         JSON.stringify({ view: page.view, props: page.props }).replace(/</g, "\\u003c");
 
-      if (restoreScroll) scroll.restore();
+      restoration?.release();
+      if (offset) window.scrollTo(...offset);
       if (!traversal) {
         const heading = document.querySelector<HTMLElement>("main h1");
         if (heading) {
@@ -298,6 +301,7 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
         else window.location.assign(url.href);
       }
     } finally {
+      restoration?.release();
       if (pending?.controller === request) pending = undefined;
     }
   }

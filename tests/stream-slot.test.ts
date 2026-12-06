@@ -1,5 +1,13 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { withStreamSlot } from "../react/stream-slot";
+
+import { mockGlobal } from "./browser-globals";
+
+let restoreWindow: (() => void) | undefined;
+afterEach(() => {
+  restoreWindow?.();
+  restoreWindow = undefined;
+});
 
 for (const protocol of ["http/1.1", "h2", "h3"]) test("eight tabs share two slots after loading over " + protocol, async () => {
   const held = new Set<string>();
@@ -10,9 +18,9 @@ for (const protocol of ["http/1.1", "h2", "h3"]) test("eight tabs share two slot
       try { return await fn({ name }); } finally { held.delete(name); }
     },
   };
-  Object.assign(globalThis, { window: { navigator: { locks }, performance: {
+  restoreWindow = mockGlobal("window", { navigator: { locks }, performance: {
     getEntriesByType: () => [{ nextHopProtocol: protocol }],
-  } } });
+  } });
   const tabs = Array.from({ length: 8 }, () => new AbortController());
   const open = new Set<number>();
   const runs = tabs.map((tab, i) => withStreamSlot(tab.signal, () => open.add(i)));
@@ -30,16 +38,15 @@ for (const protocol of ["http/1.1", "h2", "h3"]) test("eight tabs share two slot
   } finally {
     tabs.forEach(tab => tab.abort());
     await Promise.all(runs);
-    Reflect.deleteProperty(globalThis, "window");
   }
 });
 
 test("failed stream setup leaves no abort listener on a reusable signal", async () => {
   const controller = new AbortController();
   const add = spyOn(controller.signal, "addEventListener");
-  Object.assign(globalThis, { window: { navigator: { locks: {
+  restoreWindow = mockGlobal("window", { navigator: { locks: {
     request: (_: string, __: unknown, fn: Function) => fn({}),
-  } } } });
+  } } });
   try {
     for (let i = 0; i < 3; i++) {
       await expect(withStreamSlot(controller.signal, () => { throw Error("setup"); })).rejects.toThrow("setup");
@@ -47,6 +54,5 @@ test("failed stream setup leaves no abort listener on a reusable signal", async 
     expect(add).not.toHaveBeenCalled();
   } finally {
     add.mockRestore();
-    Reflect.deleteProperty(globalThis, "window");
   }
 });

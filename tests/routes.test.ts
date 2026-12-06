@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { fileRoute, registerView } from "../react/routes";
+import { discoverViews, fileRoute, registerView } from "../react/routes";
 
 test("equivalent dynamic routes report both files, while different matchers coexist", () => {
   const sources = new Map<string, string>();
@@ -16,4 +16,16 @@ test("file routes preserve parameter syntax and encode literal browser path segm
   expect(fileRoute("blog/{slug}")).toBe("/blog/%7Bslug%7D");
   expect(fileRoute("a\tb/c\rd/e\nf")).toBe("/a%09b/c%0Dd/e%0Af");
   expect(fileRoute("team/@docs")).toBe("/team/@docs");
+});
+
+test("Windows and POSIX scans build the same nested route and layout tree", () => {
+  const paths = ["layout.tsx", "blog/layout.tsx", "blog/[slug]/page.tsx"];
+  const expected = [
+    { route: "/blog/{slug}", file: paths[2], layouts: [paths[1], paths[0]] },
+    { route: "#not-found", layouts: [paths[0]] },
+  ];
+  expect(discoverViews(paths, "/")).toEqual(expected);
+  expect(discoverViews(paths, "\\")).toEqual(expected);
+  expect(discoverViews(paths.map(path => path.replaceAll("/", "\\")), "\\")).toEqual(expected);
+  expect(discoverViews(["a\\b/page.tsx"], "/")[0].route).toBe("/a%5Cb");
 });

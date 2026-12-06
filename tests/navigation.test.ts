@@ -2,9 +2,13 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { startNavigation } from "../react/navigation";
 import { forgetPage } from "../react/page-cache";
 
+import { mockGlobal } from "./browser-globals";
+
+const restoreGlobals: (() => void)[] = [];
+
 // The transport, clock and events are controlled separately so a click can
 // adopt a read before its headers arrive.
-function browser(initialLifetime = 300, initialState: unknown = null) {
+function browser(initialLifetime = 300, initialState: unknown = null, withNavigation = true) {
   const location = Object.assign(new URL("https://example.test/start"), {
     assign: (url: string) => fallbacks.push(["assign", url]),
     reload: () => fallbacks.push(["reload", location.href]),
@@ -28,13 +32,13 @@ function browser(initialLifetime = 300, initialState: unknown = null) {
   const listen = (type: string, fn: Function) => listeners.set(type, fn);
   const window = {
     location, EventSource: Stream,
-    navigation: { currentEntry: { key: "initial" } },
+    navigation: withNavigation ? { currentEntry: { key: "initial" } } : undefined,
     navigator: { locks: { request: (_: string, __: unknown, fn: Function) => fn({}) } as { request: Function } | undefined },
     scrollX: 0, scrollY: 0,
     addEventListener: listen, scrollTo(x: number, y: number) { this.scrollX = x; this.scrollY = y; },
     history: {
       state: initialState,
-      pushState(state: unknown, _: string, href: string) { this.state = state; window.navigation.currentEntry.key = String(pushes.length); pushes.push(href); location.href = href; },
+      pushState(state: unknown, _: string, href: string) { this.state = state; if (window.navigation) window.navigation.currentEntry.key = String(pushes.length); pushes.push(href); location.href = href; },
       replaceState(state: unknown, _: string, href?: string) { this.state = state; if (href) location.href = href; },
     },
     setTimeout(fn: Function) { const id = ++nextTimer; timers.set(id, fn); return id; },
@@ -57,7 +61,8 @@ function browser(initialLifetime = 300, initialState: unknown = null) {
     createElement: () => ({ content: {} }), getElementById: () => props,
     head: { querySelectorAll: () => [], append() {} },
   };
-  Object.assign(globalThis, { window, document });
+  restoreGlobals.push(mockGlobal("window", window));
+  restoreGlobals.push(mockGlobal("document", document));
   startNavigation({ view: "initial", props: {}, cacheSeconds: initialLifetime, revalidation: { keys: [], cursor: "replicaA-0" } },
     page => renders.push(page.props));
   const ready = () => streams.at(-1)!.onmessage!({ data: "ready", lastEventId: "replicaA-1" });
@@ -74,8 +79,7 @@ function browser(initialLifetime = 300, initialState: unknown = null) {
 const settle = () => Bun.sleep(0);
 afterEach(() => {
   forgetPage();
-  Reflect.deleteProperty(globalThis, "window");
-  Reflect.deleteProperty(globalThis, "document");
+  for (const restore of restoreGlobals.splice(0).reverse()) restore();
 });
 
 for (const [ttl, policy] of [[0, ""], [300, "no-store"], [300, 'no-cache="Set-Cookie"']] as const) {
@@ -220,6 +224,22 @@ for (const [policy, headers, epoch] of [
   });
 }
 
+for (const terminal of [true, false]) {
+  test("queued prefetches follow their stream lease (terminal=" + terminal + ")", async () => {
+    const tab = browser(0);
+    for (let i = 0; i < 4; i++) tab.hover("/old" + i);
+    const stream = tab.streams[0];
+    stream.readyState = terminal ? 2 : 0;
+    stream.onerror!();
+    tab.hover("/new");
+    await settle();
+    expect(tab.streams.length).toBe(terminal ? 2 : 1);
+    tab.ready();
+    expect(tab.requests.map(r => new URL(r.href).pathname))
+      .toEqual(terminal ? ["/new"] : ["/old0", "/old1", "/old2", "/old3"]);
+  });
+}
+
 test("a single focus opens a stream and starts prefetch on readiness", () => {
   const tab = browser(0);
   tab.link("focusin", "/post");
@@ -274,7 +294,7 @@ for (const state of [17, ["foreign"]]) test("traversal preserves application sta
   expect(tab.window.scrollY).toBe(0);
   tab.location.pathname = "/start";
   tab.window.history.state = originalEntry;
-  tab.window.navigation.currentEntry.key = "initial";
+  tab.window.navigation!.currentEntry.key = "initial";
   tab.listeners.get("popstate")!();
   expect(tab.window.scrollY).toBe(0);
   tab.requests[1].finish();
@@ -286,6 +306,35 @@ for (const state of [17, ["foreign"]]) test("traversal preserves application sta
   tab.listeners.get("popstate")!();
   expect(tab.window.scrollY).toBe(200);
   expect(tab.requests.length).toBe(2);
+});
+
+test("legacy Back keeps the native scroll range until the uncached page renders", async () => {
+  const tab = browser(0, 17, false);
+  const viewport = { clientWidth: 800, clientHeight: 600, scrollWidth: 800, scrollHeight: 2400 };
+  let spacer: { style: { height: string } } | undefined;
+  Object.assign(document, {
+    scrollingElement: viewport,
+    documentElement: { append(node: typeof spacer) { spacer = node; } },
+    createElement: () => ({ style: {}, remove() { spacer = undefined; } }),
+  });
+
+  tab.window.scrollY = 1200;
+  tab.click("/short");
+  tab.requests[0].finish(0);
+  await settle();
+  viewport.scrollHeight = viewport.clientHeight;
+  tab.location.pathname = "/start";
+  tab.window.history.state = 17;
+  tab.listeners.get("popstate")!();
+  expect(spacer!.style.height).toBe("1800px");
+  // The browser restores its selected entry before the delayed fetch finishes.
+  tab.window.scrollY = 1200;
+  tab.renders.push = () => { tab.window.scrollY = 0; return 0; };
+  tab.requests[1].finish(0);
+  await settle();
+  expect(tab.window.scrollY).toBe(1200);
+  expect(tab.window.history.state).toBe(17);
+  expect(spacer).toBeUndefined();
 });
 
 test("a disconnected visit cannot acknowledge a missed invalidation", async () => {

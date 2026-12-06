@@ -1,9 +1,9 @@
 // Run from the application's directory. Both targets compile the same route tree.
-import { fileRoute, registerView } from "./routes";
+import { discoverViews } from "./routes";
 import { createRequire } from "node:module";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 
 const requireApp = createRequire(resolve("package.json"));
 const { build } = requireApp("esbuild");
@@ -13,7 +13,7 @@ const domVersion = requireApp("react-dom/package.json").version;
 if (!reactVersion.startsWith("19.") || domVersion !== reactVersion) {
   throw new Error(`RustJX requires matching React 19 and React DOM 19 versions (found ${reactVersion} and ${domVersion}).`);
 }
-const files = Array.from(new Bun.Glob("**/*.tsx").scanSync({ cwd: "app" })).sort();
+const files = new Bun.Glob("**/*.tsx").scanSync({ cwd: "app" });
 const components = new Map<string, string>();
 function component(file: string) {
   if (!components.has(file)) components.set(file, "Component" + components.size);
@@ -21,25 +21,11 @@ function component(file: string) {
 }
 const pages: string[] = [];
 const views: string[] = [];
-const sources = new Map<string, string>();
-for (const file of files.filter(f => f === "page.tsx" || f.endsWith("/page.tsx") || f === "not-found.tsx")) {
-  let dir = dirname(file);
-  const route = file === "not-found.tsx" ? "#not-found" : fileRoute(dir);
-  registerView(sources, route, file);
+for (const { route, file, layouts } of discoverViews(files, sep)) {
   if (route !== "#not-found") pages.push(route);
-  let tree = `createElement(${component(file)}, { ...props, key: pageKey })`;
-  while (true) {
-    const layout = join(dir, "layout.tsx");
-    if (files.includes(layout)) tree = `createElement(${component(layout)}, null, ${tree})`;
-    if (dir === ".") break;
-    dir = dirname(dir);
-  }
+  let tree = file ? `createElement(${component(file)}, { ...props, key: pageKey })` : 'createElement("h1", null, "404")';
+  for (const layout of layouts) tree = `createElement(${component(layout)}, null, ${tree})`;
   views.push(`case ${JSON.stringify(route)}: return ${tree};`);
-}
-if (!files.includes("not-found.tsx")) {
-  let missing = 'createElement("h1", null, "404")';
-  if (files.includes("layout.tsx")) missing = `createElement(${component("layout.tsx")}, null, ${missing})`;
-  views.push(`case "#not-found": return ${missing};`);
 }
 const imports = [...components].map(([file, name]) =>
   `import ${name} from ${JSON.stringify("./app/" + file)};`).join("\n");
