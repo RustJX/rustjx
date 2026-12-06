@@ -12,11 +12,12 @@ async function loadPage(url: URL, signal: AbortSignal): Promise<LoadedPage> {
   const response = await window.fetch(url.href, {
     headers: { Accept: pageType }, signal, redirect: "manual", mode: "same-origin", cache: "no-store",
   });
-  if (response.redirected || (!response.ok && response.status !== 404) || response.headers.get("content-type")?.split(";")[0] !== pageType) {
+  if (response.redirected || !response.url || new URL(response.url).origin !== window.location.origin || (!response.ok && response.status !== 404) || response.headers.get("content-type")?.split(";")[0] !== pageType) {
+    // Initiate cancellation without making document fallback wait for the producer.
+    void response.body?.cancel().catch(() => {});
     throw new Error("Document navigation required");
   }
   const finalUrl = new URL(response.url);
-  if (finalUrl.origin !== window.location.origin) throw new Error("Different origin");
   const received = Date.now();
   const headers = response.headers;
   const directives = (headers.get("cache-control") ?? "").toLowerCase().split(",").map(value => value.trim());
@@ -264,7 +265,8 @@ export function startNavigation(initial: Omit<PageData, "head">, render: (page: 
       }
       displayed = target.pathname + target.search;
       selectedPath = displayed;
-      if (!source && page.revalidation) cursor = page.revalidation.cursor;
+      // A page snapshot cannot acknowledge events missed by the stream.
+      cursor ??= page.revalidation?.cursor;
       if (page.cacheSeconds) subscribe();
       if (sameDomain(loaded)) rememberPage(displayed, loaded);
       else forgetPage(displayed);

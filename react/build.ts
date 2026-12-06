@@ -1,4 +1,5 @@
 // Run from the application's directory. Both targets compile the same route tree.
+import { fileRoute, registerView } from "./routes";
 import { createRequire } from "node:module";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -18,26 +19,13 @@ function component(file: string) {
   if (!components.has(file)) components.set(file, "Component" + components.size);
   return components.get(file)!;
 }
-function routeFor(dir: string) {
-  if (dir === ".") return "/";
-  return "/" + dir.split("/").map(segment => {
-    if (segment.startsWith("[") && segment.endsWith("]")) {
-      const parameter = segment.slice(1, -1);
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(parameter)) throw new Error("Invalid route parameter: " + segment);
-      return "{" + parameter + "}";
-    }
-    return segment;
-  }).join("/");
-}
 const pages: string[] = [];
 const views: string[] = [];
 const sources = new Map<string, string>();
 for (const file of files.filter(f => f === "page.tsx" || f.endsWith("/page.tsx") || f === "not-found.tsx")) {
   let dir = dirname(file);
-  const route = file === "not-found.tsx" ? "#not-found" : routeFor(dir);
-  const previous = sources.get(route);
-  if (previous) throw new Error(`Duplicate route ${route}: app/${previous} and app/${file}`);
-  sources.set(route, file);
+  const route = file === "not-found.tsx" ? "#not-found" : fileRoute(dir);
+  registerView(sources, route, file);
   if (route !== "#not-found") pages.push(route);
   let tree = `createElement(${component(file)}, { ...props, key: pageKey })`;
   while (true) {

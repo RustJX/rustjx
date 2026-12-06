@@ -1096,10 +1096,12 @@ dependencies = [
  "axum",
  "boa_engine",
  "futures-util",
+ "percent-encoding",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tower",
  "url",
 ]
 

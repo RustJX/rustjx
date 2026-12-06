@@ -38,6 +38,7 @@ impl Rule {
         assert!(
             target.starts_with('/')
                 && !target.starts_with("//")
+                && !target.chars().any(char::is_control)
                 && !target.contains(['?', '#', '\\']),
             "expected a local destination path"
         );
@@ -91,6 +92,16 @@ impl Rule {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn control_characters_are_rejected_at_registration() {
+        for destination in ["/a\tb", "/a\nb", "/a\rb", "/a\u{007f}b"] {
+            assert!(
+                std::panic::catch_unwind(|| Rule::new("/", destination, RedirectKind::Temporary))
+                    .is_err()
+            );
+        }
+    }
+
     #[test]
     fn see_other_returns_location_and_query() {
         let rule = Rule::new("/submit/{id}", "/done/{id}", RedirectKind::SeeOther);

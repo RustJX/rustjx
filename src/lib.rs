@@ -14,6 +14,17 @@ pub use revalidation::{InvalidRevalidationPath, Revalidator};
 use boa_engine::{Context, JsValue, Source, js_string};
 use serde::Serialize;
 
+/// Matcher identity for a whole-segment capture in a generated page route.
+fn route_segment_shape(segment: &str) -> &str {
+    let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+        return segment;
+    };
+    if name.is_empty() || name.contains(['{', '}']) {
+        return segment;
+    }
+    if name.starts_with('*') { "{*}" } else { "{}" }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RenderError {
     #[error("could not serialize page props: {0}")]

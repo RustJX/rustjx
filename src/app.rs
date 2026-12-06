@@ -55,6 +55,7 @@ pub struct App {
     revalidator: Revalidator,
     redirects: Router,
     router: Router<Site>,
+    patterns: BTreeMap<String, String>,
     lang: String,
     assets: Assets,
     metadata: BTreeMap<String, Metadata>,
@@ -65,6 +66,7 @@ impl App {
     pub fn new(lang: &str, assets: Assets) -> Self {
         Self {
             router: Router::new(),
+            patterns: BTreeMap::new(),
             revalidator: Revalidator::new(),
             redirects: Router::new(),
             lang: lang.into(),
@@ -91,6 +93,23 @@ impl App {
         self
     }
 
+    // Axum can merge different HTTP methods only when capture names also agree.
+    fn register_pattern(&mut self, route: &str) {
+        let shape = route
+            .split('/')
+            .map(crate::route_segment_shape)
+            .collect::<Vec<_>>()
+            .join("/");
+        let registered = self
+            .patterns
+            .entry(shape)
+            .or_insert_with(|| route.to_owned());
+        assert!(
+            registered == route,
+            "conflicting route patterns {registered} and {route}: use the same parameter names for all methods"
+        );
+    }
+
     pub fn page<H, T>(mut self, route: &str, handler: H) -> Self
     where
         H: Handler<T, Site>,
@@ -100,6 +119,7 @@ impl App {
             self.assets.pages.contains(&route),
             "missing React page for {route}"
         );
+        self.register_pattern(route);
         self.router = self.router.route(
             route,
             get(handler).layer(Extension(PageRoute(route.into()))),
@@ -108,6 +128,7 @@ impl App {
     }
 
     pub fn api(mut self, route: &str, methods: MethodRouter<Site>) -> Self {
+        self.register_pattern(route);
         self.router = self.router.route(route, methods);
         self
     }
@@ -320,9 +341,13 @@ impl Page {
                 page: Input<T>,
                 head: String,
             }
-            let body = match serde_json::to_vec(&Navigation { page: input, head }) {
-                Ok(body) => body,
-                Err(error) => return server_error(error),
+            let payload = Navigation { page: input, head };
+            let body = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                serde_json::to_vec(&payload)
+            })) {
+                Ok(Ok(body)) => body,
+                Ok(Err(error)) => return server_error(error),
+                Err(_) => return server_error("page data serializer panicked"),
             };
             return (
                 status,
@@ -423,6 +448,51 @@ mod tests {
             .into_router(Url::parse("https://user:sample@example.test").unwrap());
     }
 
+    const ROUTE_ASSETS: Assets = Assets {
+        pages: &["/release%20notes/{id}"],
+        ..ASSETS
+    };
+
+    #[test]
+    #[should_panic(expected = "use the same parameter names")]
+    fn registering_conflicting_capture_names_reports_the_contract() {
+        App::new("en", ROUTE_ASSETS)
+            .api("/release%20notes/{slug}", axum::routing::post(|| async {}))
+            .page("/release%20notes/{id}", || async {});
+    }
+
+    #[test]
+    fn encoded_page_and_api_share_one_pattern_and_dispatch_by_method() {
+        use tower::ServiceExt;
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let app = App::new("en", ROUTE_ASSETS)
+                .page("/release%20notes/{id}", |page: Page| async move {
+                    page.render("article", Metadata::default()).await
+                })
+                .api(
+                    "/release%20notes/{id}",
+                    axum::routing::post(|| async { "updated" }),
+                )
+                .into_router(Url::parse("https://example.test").unwrap());
+            for (method, accept, expected) in [
+                ("GET", "text/html", "<!doctype html>"),
+                ("GET", PAGE_MEDIA_TYPE, "/release%20notes/{id}"),
+                ("POST", "text/plain", "updated"),
+            ] {
+                let req = axum::http::Request::builder()
+                    .method(method)
+                    .uri("/release%20notes/42")
+                    .header(header::ACCEPT, accept)
+                    .body(axum::body::Body::empty())
+                    .unwrap();
+                let res = app.clone().oneshot(req).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(res.into_body(), 10000).await.unwrap();
+                assert!(std::str::from_utf8(&body).unwrap().contains(expected));
+            }
+        });
+    }
+
     #[test]
     fn navigation_serialization_errors_have_an_error_status_and_no_page_media_type() {
         struct Invalid;
@@ -499,8 +569,19 @@ mod tests {
         }
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let site = site();
-            let failed = page(&site).render(Broken, Metadata::default()).await;
-            assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            for wants_data in [false, true] {
+                let mut request = page(&site);
+                request.wants_data = wants_data;
+                let failed = request.render(Broken, Metadata::default()).await;
+                assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+                assert!(!failed.headers().contains_key(header::CONTENT_TYPE));
+                let mut next = page(&site);
+                next.wants_data = wants_data;
+                assert_eq!(
+                    next.render((), Metadata::default()).await.status(),
+                    StatusCode::OK
+                );
+            }
             let next = page(&site).render((), Metadata::default()).await;
             assert_eq!(next.status(), StatusCode::OK);
         });

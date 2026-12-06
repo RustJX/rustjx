@@ -12,7 +12,7 @@ function browser(initialLifetime = 300) {
   const fallbacks: string[][] = [];
   const pushes: string[] = [];
   const renders: unknown[] = [];
-  const requests: { href: string; init: RequestInit; reject: () => void; finish: (ttl?: number, policy?: string, status?: number, headers?: Record<string, string>, epoch?: string) => void }[] = [];
+  const requests: { href: string; init: RequestInit; reject: () => void; finish: (ttl?: number, policy?: string, status?: number, headers?: Record<string, string>, epoch?: string, revision?: string) => void }[] = [];
   const listeners = new Map<string, Function>();
   const timers = new Map<number, Function>();
   const props = { textContent: "" };
@@ -21,7 +21,7 @@ function browser(initialLifetime = 300) {
     readyState = 1;
     onmessage?: Function;
     onerror?: Function;
-    constructor() { streams.push(this); }
+    constructor(public url: string) { streams.push(this); }
     close() { this.readyState = 2; }
   }
   const listen = (type: string, fn: Function) => listeners.set(type, fn);
@@ -40,10 +40,10 @@ function browser(initialLifetime = 300) {
     fetch(href: string, init: RequestInit) {
       return new Promise((resolve, reject) => {
         const version = requests.length + 1;
-        requests.push({ href, init, reject: () => reject(new TypeError("fetch failed")), finish(ttl = 300, policy = "", status = 200, headers = {}, epoch = "replicaA") {
+        requests.push({ href, init, reject: () => reject(new TypeError("fetch failed")), finish(ttl = 300, policy = "", status = 200, headers = {}, epoch = "replicaA", revision = "0") {
           resolve({ ok: status === 200, status, url: href,
             headers: new Headers({ "Content-Type": "application/vnd.rustjx.page+json", "Cache-Control": policy, ...headers }),
-            json: async () => ({ view: "post", props: { version, text: "<<example" }, head: "", cacheSeconds: ttl, revalidation: { cursor: epoch + "-0", keys: [] } }),
+            json: async () => ({ view: "post", props: { version, text: "<<example" }, head: "", cacheSeconds: ttl, revalidation: { cursor: epoch + "-" + revision, keys: [] } }),
           });
         } });
       });
@@ -264,3 +264,42 @@ test("traversal restores the entry offset after the delayed render", async () =>
   expect(tab.window.scrollY).toBe(200);
   expect(tab.requests.length).toBe(2);
 });
+
+test("a disconnected visit cannot acknowledge a missed invalidation", async () => {
+  const tab = browser();
+  tab.click("/saved");
+  tab.requests[0].finish();
+  await settle();
+  tab.listeners.get("pagehide")!();
+  tab.window.performance.getEntriesByType = () => [{ nextHopProtocol: "http/1.1" }];
+  tab.listeners.get("pageshow")!({ persisted: true });
+  tab.click("/other");
+  tab.requests[1].finish(300, "", 200, {}, "replicaA", "2");
+  await settle();
+  tab.window.performance.getEntriesByType = () => [{ nextHopProtocol: "h2" }];
+  tab.hover("/saved");
+  const reconnect = tab.streams.at(-1)!;
+  expect(reconnect.url).toContain("since=replicaA-1");
+  reconnect.onmessage!({ data: "reset", lastEventId: "replicaA-2" });
+  tab.click("/saved");
+  expect(tab.requests.length).toBe(3);
+  tab.requests[2].finish();
+  await settle();
+  expect(tab.renders.at(-1)).toMatchObject({ version: 3 });
+});
+
+for (const via of ["hover", "click"] as const) {
+  test(`rejecting streaming non-page data cancels the body on ${via}`, async () => {
+    const tab = browser();
+    let cancelled = false;
+    const body = new ReadableStream({ cancel() { cancelled = true; } });
+    tab.window.fetch = async () => ({
+      url: "https://example.test/feed", status: 200, ok: true, body,
+      headers: new Headers({ "content-type": "text/event-stream" }),
+    });
+    tab[via]("/feed");
+    await settle();
+    expect(cancelled).toBe(true);
+    expect(tab.fallbacks.length).toBe(via === "click" ? 1 : 0);
+  });
+}

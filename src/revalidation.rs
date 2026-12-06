@@ -1,8 +1,9 @@
 //! On-demand invalidation of data held by client routers of one application.
 use std::{
+    borrow::Cow,
     collections::hash_map::RandomState,
     convert::Infallible,
-    hash::BuildHasher,
+    hash::{BuildHasher, Hash, Hasher},
     sync::{Arc, Mutex},
 };
 
@@ -63,9 +64,19 @@ impl Revalidator {
         }))
     }
 
-    fn token(&self, path: &str) -> String {
-        // Events are shared across clients. Keep URLs out of this feed.
-        format!("p:{:016x}", self.0.hash.hash_one(path))
+    fn path_token(&self, path: &str) -> String {
+        // Hash each decoded component separately so encoded slashes remain data.
+        let mut hash = self.0.hash.build_hasher();
+        "path".hash(&mut hash);
+        for segment in path.split('/') {
+            let bytes: Cow<'_, [u8]> = percent_encoding::percent_decode_str(segment).into();
+            bytes.hash(&mut hash);
+        }
+        format!("p:{:016x}", hash.finish())
+    }
+
+    fn route_token(&self, route: &str) -> String {
+        format!("p:{:016x}", self.0.hash.hash_one(("route", route)))
     }
 
     fn cursor(&self, revision: u64) -> String {
@@ -75,7 +86,7 @@ impl Revalidator {
     pub(crate) fn stamp(&self, pathname: &str, route: &str) -> PageStamp {
         PageStamp {
             cursor: self.cursor(*self.0.revision.lock().unwrap()),
-            keys: [self.token(pathname), self.token(route)],
+            keys: [self.path_token(pathname), self.route_token(route)],
         }
     }
 
@@ -89,7 +100,14 @@ impl Revalidator {
         {
             return Err(InvalidRevalidationPath);
         }
-        self.publish(Some(self.token(path)));
+        let is_pattern = path
+            .split('/')
+            .any(|s| matches!(crate::route_segment_shape(s), "{}" | "{*}"));
+        self.publish(Some(if is_pattern {
+            self.route_token(path)
+        } else {
+            self.path_token(path)
+        }));
         Ok(())
     }
 
@@ -214,6 +232,22 @@ mod tests {
                 axum::http::StatusCode::NO_CONTENT
             );
         });
+    }
+
+    #[test]
+    fn literal_and_escaped_spellings_share_only_their_own_invalidation() {
+        let cache = Revalidator::new();
+        let literal = cache.stamp("/blog/%66irst", "/blog/{slug}");
+        let (_, mut changes) = cache.subscribe();
+        cache.revalidate_path("/blog/first").unwrap();
+        assert_eq!(
+            changes.try_recv().unwrap().token.as_ref(),
+            Some(&literal.keys[0])
+        );
+        assert_ne!(cache.path_token("/a%2fb"), cache.path_token("/a/b"));
+        assert_eq!(cache.path_token("/a%2fb"), cache.path_token("/a%2Fb"));
+        assert_ne!(cache.path_token("/blog/%7Bslug%7D"), literal.keys[1]);
+        assert_ne!(cache.path_token("/blog/%2566irst"), literal.keys[0]);
     }
 
     #[test]
