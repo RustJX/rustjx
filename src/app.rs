@@ -97,6 +97,8 @@ pub struct App {
     client_assets: ClientAssets,
     pub(crate) drain_timeout: Duration,
     page_concurrency: usize,
+    page_queue_capacity: usize,
+    page_queue_timeout: Duration,
     stream_limit: usize,
     revalidator: Revalidator,
     redirects: Router,
@@ -144,6 +146,8 @@ impl App {
             client_assets: ClientAssets::new(assets),
             drain_timeout: Duration::from_secs(30),
             page_concurrency: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            page_queue_capacity: 32,
+            page_queue_timeout: Duration::from_secs(2),
             stream_limit: 256,
             router: Router::new(),
             patterns: BTreeMap::new(),
@@ -187,6 +191,15 @@ impl App {
     /// Maximum simultaneous extracted pages, including data loading and rendering.
     pub fn page_concurrency(mut self, limit: usize) -> Self {
         self.page_concurrency = limit;
+        self
+    }
+
+    /// Allow up to `capacity` page requests to wait for an active slot in FIFO order.
+    /// Defaults to 32 waiting requests and a two-second wait. A full queue or an
+    /// expired wait returns HTTP 503. Set either value to zero to disable waiting.
+    pub fn page_queue(mut self, capacity: usize, timeout: Duration) -> Self {
+        self.page_queue_capacity = capacity;
+        self.page_queue_timeout = timeout;
         self
     }
 
@@ -344,6 +357,12 @@ impl App {
             revalidator: self.revalidator,
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(self.page_concurrency)),
+            queue_slots: Semaphore::new(if self.page_concurrency == 0 {
+                0
+            } else {
+                self.page_queue_capacity
+            }),
+            queue_timeout: self.page_queue_timeout,
             blocking_slots: Arc::new(Semaphore::new(self.page_concurrency)),
             assets,
             public_url,
@@ -369,6 +388,8 @@ struct Settings {
     revalidator: Revalidator,
     initialized: Mutex<bool>,
     render_slots: Arc<Semaphore>,
+    queue_slots: Semaphore,
+    queue_timeout: Duration,
     blocking_slots: Arc<Semaphore>,
     assets: Assets,
     public_url: Url,
@@ -382,6 +403,25 @@ struct Settings {
 pub struct Site(Arc<Settings>);
 
 impl Site {
+    async fn acquire_page_slot(&self) -> Result<OwnedSemaphorePermit, StatusCode> {
+        let slots = &self.0.render_slots;
+        if let Ok(permit) = slots.clone().try_acquire_owned() {
+            return Ok(permit);
+        }
+        if self.0.queue_timeout.is_zero() {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let _waiting = self
+            .0
+            .queue_slots
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        tokio::time::timeout(self.0.queue_timeout, slots.clone().acquire_owned())
+            .await
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+    }
+
     pub(crate) fn client_assets(&self) -> &ClientAssets {
         &self.0.client_assets
     }
@@ -410,12 +450,7 @@ pub struct Page {
 impl FromRequestParts<Site> for Page {
     type Rejection = StatusCode;
     async fn from_request_parts(parts: &mut Parts, site: &Site) -> Result<Self, Self::Rejection> {
-        let permit = site
-            .0
-            .render_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let permit = site.acquire_page_slot().await?;
         let route = parts
             .extensions
             .get::<PageRoute>()
@@ -651,6 +686,8 @@ mod tests {
             revalidator: Revalidator::new(),
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(1)),
+            queue_slots: Semaphore::new(1),
+            queue_timeout: Duration::from_millis(50),
             blocking_slots: Arc::new(Semaphore::new(1)),
             assets: ASSETS,
             public_url: Url::parse("https://example.test").unwrap(),
@@ -878,7 +915,8 @@ mod tests {
     }
 
     #[test]
-    fn busy_pages_shed_load_before_handlers_and_leave_apis_responsive() {
+    fn busy_pages_queue_in_order_and_leave_apis_responsive() {
+        use futures_util::FutureExt;
         use tower::ServiceExt;
         // One async worker makes inline serialization observable.
         tokio::runtime::Builder::new_current_thread()
@@ -904,6 +942,7 @@ mod tests {
                 let count = calls.clone();
                 let app = App::new("en", ASSETS)
                     .page_concurrency(1)
+                    .page_queue(2, Duration::from_secs(5))
                     .page("/", move |page: Page| {
                         count.fetch_add(1, Ordering::SeqCst);
                         let paused = gate.lock().unwrap().take();
@@ -920,11 +959,16 @@ mod tests {
                     .into_router(Url::parse("https://example.test").unwrap());
                 let first = tokio::spawn(app.clone().oneshot(request("/", PAGE_MEDIA_TYPE)));
                 running.await.unwrap();
+                let mut second = Box::pin(app.clone().oneshot(request("/", "text/html")));
+                let mut third = Box::pin(app.clone().oneshot(request("/", PAGE_MEDIA_TYPE)));
+                assert!(second.as_mut().now_or_never().is_none());
+                assert!(third.as_mut().now_or_never().is_none());
                 for accept in ["text/html", PAGE_MEDIA_TYPE] {
                     assert_eq!(
                         app.clone()
                             .oneshot(request("/", accept))
-                            .await
+                            .now_or_never()
+                            .expect("full page queue must reject immediately")
                             .unwrap()
                             .status(),
                         StatusCode::SERVICE_UNAVAILABLE
@@ -941,14 +985,31 @@ mod tests {
                 );
                 release.send(()).unwrap();
                 assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
-                assert_eq!(
-                    app.oneshot(request("/", "text/html"))
-                        .await
-                        .unwrap()
-                        .status(),
-                    StatusCode::OK
-                );
+                assert!(third.as_mut().now_or_never().is_none());
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+                assert_eq!(second.await.unwrap().status(), StatusCode::OK);
+                assert_eq!(third.await.unwrap().status(), StatusCode::OK);
+                assert_eq!(calls.load(Ordering::SeqCst), 3);
             });
+    }
+
+    #[tokio::test]
+    async fn cancelled_and_expired_waits_release_queue_capacity() {
+        use futures_util::FutureExt;
+        let site = site();
+        let active = site.acquire_page_slot().await.unwrap();
+        let mut cancelled = Box::pin(site.acquire_page_slot());
+        assert!(cancelled.as_mut().now_or_never().is_none());
+        drop(cancelled);
+
+        let mut expiring = Box::pin(site.acquire_page_slot());
+        assert!(expiring.as_mut().now_or_never().is_none());
+        assert_eq!(expiring.await.unwrap_err(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let mut next = Box::pin(site.acquire_page_slot());
+        assert!(next.as_mut().now_or_never().is_none());
+        drop(active);
+        assert!(next.await.is_ok());
     }
 
     #[test]
