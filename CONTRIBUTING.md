@@ -7,6 +7,7 @@ Use a current stable Rust toolchain with the `rustfmt` component. From the root 
 ```sh
 cargo fmt --all --check
 cargo test --locked
+cargo test --locked --no-default-features --features boa
 ```
 
 The Rust server, renderer and revalidation API live in `src/`. The React build tool, client router and page cache live in `react/`. The Rust checks run directly from this checkout. With Bun installed, run the client router regression tests with `bun test tests`.

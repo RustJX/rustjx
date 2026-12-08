@@ -15,19 +15,30 @@ cargo rustjx dev
 
 Open [localhost:3000](http://localhost:3000). To change the home page, edit `app/page.tsx` and restart `cargo rustjx dev`.
 
-## Optional V8 renderer
+## Server-side rendering
 
-Enable the `v8` Cargo feature on your `rustjx` dependency, then select V8 when constructing the app:
+RustJX uses embedded V8 by default. `rustjx::app!().serve()` starts one worker that compiles the server bundle once and reuses it across HTML requests. Each request gets a fresh JavaScript context. Client navigation loads JSON without running the renderer.
+
+For parallel HTML renders, set the worker count at startup. Each worker owns an isolate and its own compiled bundle, so increasing the count uses more memory. The app's page concurrency limit also applies.
 
 ```rust
 fn main() -> std::io::Result<()> {
-    rustjx::app!().with_v8_workers(1)?.serve()
+    rustjx::app!().with_v8_workers(2)?.serve()
 }
 ```
 
-Each worker owns one isolate and compiles the server bundle at startup. Each HTML render evaluates that compiled code in a fresh context, so module variables are local to the request. Pass `2` for two parallel HTML renders, subject to the app's page concurrency limit. Client navigation continues to use the JSON response path.
+The first V8 build downloads a native archive for your target. See the [rusty_v8 build instructions](https://github.com/denoland/rusty_v8#build-v8-from-source) for other targets.
 
-The default app and the standalone `rustjx::render` function use Boa. The first V8 pool initializes the process-wide V8 platform. V8 runs inside the server executable. On the first build the V8 bindings download a native archive for the target platform. See the [rusty_v8 build instructions](https://github.com/denoland/rusty_v8#build-v8-from-source) for other targets.
+### Boa for low-traffic applications
+
+If idle memory use is a priority and HTML requests are infrequent, choose Boa. It creates a JavaScript context and parses the bundle for each HTML render. Add these settings to your existing `[dependencies.rustjx]` entry in `Cargo.toml` and rebuild:
+
+```toml
+default-features = false
+features = ["boa"]
+```
+
+This configuration builds without V8 and requires no changes to page handlers. Cargo combines features across dependencies, so if another dependency enables `rustjx/v8`, V8 takes precedence. The standalone `rustjx::render` function uses the same build-time selection and creates a fresh engine context for each call.
 
 ## Documentation
 

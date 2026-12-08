@@ -21,11 +21,6 @@ impl Pool {
                 "expected at least one V8 worker",
             ));
         }
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            v8::V8::initialize_platform(v8::new_default_platform(1, false).make_shared());
-            v8::V8::initialize();
-        });
         // Page submission permits bound the number of outstanding jobs. Dropping
         // the site's sender wakes the workers and releases their thread-owned isolates.
         let (send, receive) = mpsc::channel::<Job>();
@@ -74,7 +69,12 @@ pub(crate) struct Runtime {
 }
 
 impl Runtime {
-    fn new(bundle: &str) -> Result<Self, RenderError> {
+    pub(crate) fn new(bundle: &str) -> Result<Self, RenderError> {
+        static INIT: Once = Once::new();
+        INIT.call_once(|| {
+            v8::V8::initialize_platform(v8::new_default_platform(1, false).make_shared());
+            v8::V8::initialize();
+        });
         let mut isolate = v8::Isolate::new(Default::default());
         let script = {
             v8::scope!(let scope, &mut isolate);

@@ -17,6 +17,7 @@ pub use redirect::RedirectKind;
 pub use revalidation::{InvalidRevalidationPath, Revalidator};
 pub use server::SSR_STACK_SIZE;
 
+#[cfg(all(feature = "boa", not(feature = "v8")))]
 use boa_engine::{Context, JsValue, Source, js_string};
 use serde::Serialize;
 
@@ -66,9 +67,16 @@ pub struct RenderedPage {
     pub props_json: String,
 }
 
-/// Render a trusted application bundle. Each request gets isolated module state.
-/// Run this synchronous work on a blocking thread with enough stack to parse
-/// the whole bundle. The React demo configures its worker stacks to 8 MiB.
+/// Render a trusted bundle once in a fresh V8 isolate. Applications built with
+/// `App` reuse compiled code across requests on dedicated workers.
+#[cfg(feature = "v8")]
+pub fn render(bundle: &str, props: &impl Serialize) -> Result<RenderedPage, RenderError> {
+    v8_renderer::Runtime::new(bundle)?.render(props)
+}
+
+/// Render a trusted bundle in a fresh Boa context. Run this synchronous work
+/// on a blocking thread with enough stack to parse the bundle (see `SSR_STACK_SIZE`).
+#[cfg(all(feature = "boa", not(feature = "v8")))]
 pub fn render(bundle: &str, props: &impl Serialize) -> Result<RenderedPage, RenderError> {
     let data = serde_json::to_value(props)?;
     let mut context = Context::default();
@@ -94,6 +102,11 @@ pub fn render(bundle: &str, props: &impl Serialize) -> Result<RenderedPage, Rend
         html: html.to_std_string_lossy(),
         props_json: serde_json::to_string(&data)?.replace('<', "\\u003c"),
     })
+}
+
+#[cfg(not(any(feature = "v8", feature = "boa")))]
+pub fn render(_: &str, _: &impl Serialize) -> Result<RenderedPage, RenderError> {
+    compile_error!("enable a RustJX renderer: use the default v8 feature or enable boa")
 }
 
 #[cfg(test)]

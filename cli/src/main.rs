@@ -97,7 +97,7 @@ fn create(name: &str) -> io::Result<()> {
     let mut manifest = fs::OpenOptions::new()
         .append(true)
         .open(target.join("Cargo.toml"))?;
-    writeln!(manifest, "\n[dependencies.rustjx]\nversion = \"0.1.0\"")?;
+    writeln!(manifest, "\n[dependencies.rustjx]\nversion = \"0.2.0\"")?;
     fs::create_dir(target.join("app"))?;
     for (path, contents) in [
         ("src/main.rs", include_str!("../template/main.rs")),

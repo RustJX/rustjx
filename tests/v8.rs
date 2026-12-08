@@ -31,11 +31,8 @@ fn app(bundle: &'static str) -> App {
     )
 }
 
-fn router(bundle: &'static str, workers: usize) -> Router {
-    app(bundle)
-        .with_v8_workers(workers)
-        .unwrap()
-        .page_concurrency(4)
+fn router(app: App) -> Router {
+    app.page_concurrency(4)
         .page(
             "/{id}",
             |page: Page, axum::extract::Path(id): axum::extract::Path<String>| async move {
@@ -58,8 +55,8 @@ async fn get(app: &Router, path: &str, accept: &str) -> (StatusCode, String) {
 
 #[tokio::test]
 async fn v8_isolates_requests_and_keeps_navigation_and_hydration_compatible() {
-    for count in [1, 2] {
-        let pages = router(BUNDLE, count);
+    for app in [app(BUNDLE), app(BUNDLE).with_v8_workers(2).unwrap()] {
+        let pages = router(app);
         let requests = (0..12).map(|_| get(&pages, "/a%3Cb", "text/html"));
         for (status, html) in futures_util::future::join_all(requests).await {
             assert_eq!(status, StatusCode::OK);
@@ -85,14 +82,19 @@ async fn v8_isolates_requests_and_keeps_navigation_and_hydration_compatible() {
 #[test]
 fn rejects_empty_pools_and_invalid_scripts_at_startup() {
     assert!(app(BUNDLE).with_v8_workers(0).is_err());
-    let error = app("function {").with_v8_workers(1).err().unwrap();
-    assert!(error.to_string().contains("SyntaxError"), "{error}");
+    let url = Url::parse("https://example.test/").unwrap();
+    for error in [
+        app("function {").try_into_router(url).err().unwrap(),
+        app("function {").with_v8_workers(1).err().unwrap(),
+    ] {
+        assert!(error.to_string().contains("SyntaxError"), "{error}");
+    }
 }
 
 #[tokio::test]
 async fn apps_use_their_own_compiled_bundle() {
-    let first = router("globalThis.rustjxRender=()=>'first bundle'", 1);
-    let second = router("globalThis.rustjxRender=()=>'second bundle'", 1);
+    let first = router(app("globalThis.rustjxRender=()=>'first bundle'"));
+    let second = router(app("globalThis.rustjxRender=()=>'second bundle'"));
     for (app, expected) in [
         (&first, "first bundle"),
         (&second, "second bundle"),

@@ -21,7 +21,6 @@ use crate::{
     assets::{self, ClientAssets},
     metadata::{escape, public_url_allowed},
     redirect::Rule,
-    render,
     revalidation::{PageStamp, events},
 };
 
@@ -192,7 +191,7 @@ impl App {
         self
     }
 
-    /// Use embedded V8 for HTML rendering. Each worker compiles the trusted server
+    /// Set the V8 worker count (default one). Each worker compiles the trusted server
     /// bundle once and runs it in a fresh JavaScript context for every request.
     /// Returns an error if a worker fails to start or the bundle cannot compile.
     #[cfg(feature = "v8")]
@@ -352,13 +351,22 @@ impl App {
         self
     }
 
-    /// Host on a Tokio runtime built with `thread_stack_size(rustjx::SSR_STACK_SIZE)`.
-    /// Boa parses and renders the server bundle on that runtime's blocking pool.
+    /// Build an Axum router. Panics if V8 workers cannot start or the URL is invalid.
+    /// Use `try_into_router` to handle startup errors. Boa hosts should configure
+    /// their Tokio runtime with `thread_stack_size(rustjx::SSR_STACK_SIZE)`.
     pub fn into_router(self, public_url: Url) -> Router {
-        assert!(
-            public_url_allowed(&public_url),
-            "expected a credential-free HTTP(S) public URL"
-        );
+        self.try_into_router(public_url)
+            .expect("could not start RustJX router")
+    }
+
+    /// Build an Axum router, reporting invalid URLs and renderer startup errors.
+    pub fn try_into_router(self, public_url: Url) -> std::io::Result<Router> {
+        if !public_url_allowed(&public_url) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "expected a credential-free HTTP(S) public URL",
+            ));
+        }
         let assets = self.assets;
         let site = Site(Arc::new(Settings {
             build_id: assets.compatibility_id(
@@ -369,7 +377,11 @@ impl App {
             client_assets: self.client_assets,
             revalidator: self.revalidator,
             #[cfg(feature = "v8")]
-            v8: self.v8,
+            v8: match self.v8 {
+                Some(pool) => pool,
+                None => crate::v8_renderer::Pool::new(assets.server, 1)?,
+            },
+            #[cfg(not(feature = "v8"))]
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(self.page_concurrency)),
             queue_slots: Semaphore::new(if self.page_concurrency == 0 {
@@ -379,7 +391,8 @@ impl App {
             }),
             queue_timeout: self.page_queue_timeout,
             blocking_slots: Arc::new(Semaphore::new(self.page_concurrency)),
-            assets,
+            #[cfg(not(feature = "v8"))]
+            bundle: assets.server,
             public_url,
             lang: self.lang,
             supported_locales: self.supported_locales,
@@ -390,10 +403,11 @@ impl App {
             .router
             .fallback(|page: Page| async move { page.not_found().await })
             .with_state(site.clone());
-        self.engine
+        Ok(self
+            .engine
             .layer(Extension(Arc::new(Semaphore::new(self.stream_limit))))
             .with_state(site)
-            .fallback_service(self.redirects.fallback_service(pages))
+            .fallback_service(self.redirects.fallback_service(pages)))
     }
 }
 
@@ -402,13 +416,15 @@ struct Settings {
     client_assets: ClientAssets,
     revalidator: Revalidator,
     #[cfg(feature = "v8")]
-    v8: Option<crate::v8_renderer::Pool>,
+    v8: crate::v8_renderer::Pool,
+    #[cfg(not(feature = "v8"))]
     initialized: Mutex<bool>,
     render_slots: Arc<Semaphore>,
     queue_slots: Semaphore,
     queue_timeout: Duration,
     blocking_slots: Arc<Semaphore>,
-    assets: Assets,
+    #[cfg(not(feature = "v8"))]
+    bundle: &'static str,
     public_url: Url,
     lang: String,
     supported_locales: BTreeSet<String>,
@@ -422,15 +438,26 @@ pub struct Site(Arc<Settings>);
 impl Site {
     fn submit_page(
         self,
-        _html: bool,
-        work: impl FnOnce(HtmlWorker) + Send + 'static,
+        html: bool,
+        work: impl FnOnce(Option<HtmlWorker>) + Send + 'static,
     ) -> std::io::Result<()> {
-        #[cfg(feature = "v8")]
-        if let Some(pool) = self.0.v8.as_ref().filter(|_| _html) {
-            return pool.submit(move |runtime| work(HtmlWorker::V8(runtime)));
+        if !html {
+            tokio::task::spawn_blocking(move || work(None));
+            return Ok(());
         }
-        tokio::task::spawn_blocking(move || work(HtmlWorker::Boa(&self.0.initialized)));
-        Ok(())
+        #[cfg(feature = "v8")]
+        {
+            self.0
+                .v8
+                .submit(move |runtime| work(Some(HtmlWorker::V8(runtime))))
+        }
+        #[cfg(not(feature = "v8"))]
+        {
+            tokio::task::spawn_blocking(move || {
+                work(Some(HtmlWorker::Boa(self.0.bundle, &self.0.initialized)))
+            });
+            Ok(())
+        }
     }
 
     async fn acquire_page_slot(&self) -> Result<OwnedSemaphorePermit, StatusCode> {
@@ -611,7 +638,6 @@ impl Page {
             head.push_str(&self.extra_head);
         }
         let lang = escape(&self.locale);
-        let bundle = settings.assets.server;
         #[derive(Serialize)]
         struct Input<T> {
             lang: String,
@@ -654,33 +680,37 @@ impl Page {
             .await
             .expect("render submission semaphore is never closed");
         let (tx, rx) = oneshot::channel();
-        let respond = move |tx: oneshot::Sender<Response>, worker: HtmlWorker| {
+        let respond = move |tx: oneshot::Sender<Response>, worker: Option<HtmlWorker>| {
             let permit = self.permit;
             if tx.is_closed() {
                 return;
             }
-            let result = if self.wants_data {
-                #[derive(Serialize)]
-                struct Navigation<T> {
-                    #[serde(flatten)]
-                    page: Input<T>,
-                    head: String,
+            let result = match worker {
+                None => {
+                    #[derive(Serialize)]
+                    struct Navigation<T> {
+                        #[serde(flatten)]
+                        page: Input<T>,
+                        head: String,
+                    }
+                    serde_json::to_vec(&Navigation { page: input, head })
+                        .map(|body| {
+                            (status, [(header::CONTENT_TYPE, PAGE_MEDIA_TYPE)], body)
+                                .into_response()
+                        })
+                        .map_err(server_error)
                 }
-                serde_json::to_vec(&Navigation { page: input, head })
-                    .map(|body| {
-                        (status, [(header::CONTENT_TYPE, PAGE_MEDIA_TYPE)], body).into_response()
-                    })
-                    .map_err(server_error)
-            } else {
-                let Some(result) = worker.render(bundle, &input, &tx) else {
-                    return;
-                };
-                let script = &site.0.client_assets.script;
-                let stylesheet = &site.0.client_assets.stylesheet;
-                result.map(|page| (status, Html(format!(
+                Some(worker) => {
+                    let Some(result) = worker.render(&input, &tx) else {
+                        return;
+                    };
+                    let script = &site.0.client_assets.script;
+                    let stylesheet = &site.0.client_assets.stylesheet;
+                    result.map(|page| (status, Html(format!(
                         r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">{head}<link rel="stylesheet" href="{mount}{stylesheet}"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="{mount}{script}"></script></body></html>"#,
                         page.html, page.props_json
                     ))).into_response()).map_err(server_error)
+                }
             };
             let response = match result {
                 Ok(mut response) => {
@@ -700,7 +730,7 @@ impl Page {
         let job = Arc::new(Mutex::new(Some(respond)));
         // Until a worker claims the closure, the request owns its permit and props.
         let queued = Arc::downgrade(&job);
-        let execute = move |worker: HtmlWorker| {
+        let execute = move |worker: Option<HtmlWorker>| {
             let _submission = submission;
             if let Some(job) = queued.upgrade() {
                 let work = job.lock().unwrap().take();
@@ -719,7 +749,8 @@ impl Page {
 }
 
 enum HtmlWorker<'a> {
-    Boa(&'a Mutex<bool>),
+    #[cfg(not(feature = "v8"))]
+    Boa(&'a str, &'a Mutex<bool>),
     #[cfg(feature = "v8")]
     V8(&'a mut crate::v8_renderer::Runtime),
 }
@@ -727,22 +758,22 @@ enum HtmlWorker<'a> {
 impl HtmlWorker<'_> {
     fn render(
         self,
-        bundle: &str,
         props: &impl Serialize,
-        tx: &oneshot::Sender<Response>,
+        _tx: &oneshot::Sender<Response>,
     ) -> Option<Result<crate::RenderedPage, crate::RenderError>> {
         match self {
-            Self::Boa(initialized) => {
+            #[cfg(not(feature = "v8"))]
+            Self::Boa(bundle, initialized) => {
                 // Initialize Boa's shared React symbols before parallel renders.
                 let mut initialized = initialized.lock().unwrap_or_else(|err| err.into_inner());
-                if tx.is_closed() {
+                if _tx.is_closed() {
                     return None;
                 }
                 if *initialized {
                     drop(initialized);
-                    return Some(render(bundle, props));
+                    return Some(crate::render(bundle, props));
                 }
-                let first = render(bundle, props);
+                let first = crate::render(bundle, props);
                 *initialized = first.is_ok();
                 Some(first)
             }
@@ -775,13 +806,15 @@ mod tests {
             client_assets: ClientAssets::new(ASSETS),
             revalidator: Revalidator::new(),
             #[cfg(feature = "v8")]
-            v8: None,
+            v8: crate::v8_renderer::Pool::new(ASSETS.server, 1).unwrap(),
+            #[cfg(not(feature = "v8"))]
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(1)),
             queue_slots: Semaphore::new(1),
             queue_timeout: Duration::from_millis(50),
             blocking_slots: Arc::new(Semaphore::new(1)),
-            assets: ASSETS,
+            #[cfg(not(feature = "v8"))]
+            bundle: ASSETS.server,
             public_url: Url::parse("https://example.test").unwrap(),
             lang: "en".into(),
             supported_locales: BTreeSet::new(),
@@ -874,15 +907,6 @@ mod tests {
     #[test]
     fn dropping_a_queued_page_releases_its_permit_before_the_worker_runs() {
         check_cancelled_page(site());
-    }
-
-    #[cfg(feature = "v8")]
-    #[test]
-    fn dropping_a_page_queued_for_v8_releases_its_permit() {
-        let mut site = site();
-        Arc::get_mut(&mut site.0).unwrap().v8 =
-            Some(crate::v8_renderer::Pool::new(ASSETS.server, 1).unwrap());
-        check_cancelled_page(site);
     }
 
     fn check_cancelled_page(site: Site) {

@@ -5,7 +5,7 @@ use url::Url;
 
 use crate::{App, metadata::public_url_allowed, transport::Connections};
 
-/// Stack size used for Tokio workers that parse and render React bundles with Boa.
+/// Stack size for SSR workers. Boa also needs this stack on the host blocking pool.
 pub const SSR_STACK_SIZE: usize = 8 * 1024 * 1024;
 
 impl App {
@@ -105,7 +105,7 @@ impl App {
             let cache = self.revalidator();
             let timeout = self.drain_timeout;
             let (stop, stopping) = oneshot::channel();
-            let router = self.into_router(url);
+            let router = self.try_into_router(url)?;
             println!("RustJX http://{local}");
             let connections = Connections::default();
             let server = axum::serve(connections.listen(listener), router)
