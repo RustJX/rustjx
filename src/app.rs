@@ -98,7 +98,7 @@ pub struct App {
     client_assets: ClientAssets,
     pub(crate) drain_timeout: Duration,
     page_concurrency: usize,
-    page_queue_capacity: usize,
+    page_queue_capacity: Option<usize>,
     page_queue_timeout: Duration,
     stream_limit: usize,
     revalidator: Revalidator,
@@ -149,8 +149,8 @@ impl App {
             client_assets: ClientAssets::new(assets),
             drain_timeout: Duration::from_secs(30),
             page_concurrency: std::thread::available_parallelism().map_or(1, |n| n.get()),
-            page_queue_capacity: 32,
-            page_queue_timeout: Duration::from_secs(2),
+            page_queue_capacity: None,
+            page_queue_timeout: Duration::from_secs(15),
             stream_limit: 256,
             router: Router::new(),
             patterns: BTreeMap::new(),
@@ -207,10 +207,11 @@ impl App {
     }
 
     /// Allow up to `capacity` page requests to wait for an active slot in FIFO order.
-    /// Defaults to 32 waiting requests and a two-second wait. A full queue or an
-    /// expired wait returns HTTP 503. Set either value to zero to disable waiting.
+    /// By default, waiting requests share a FIFO queue with no count limit.
+    /// Each request can wait up to 15 seconds to start. A full configured queue
+    /// or an expired wait returns HTTP 503. Set either value to zero to disable waiting.
     pub fn page_queue(mut self, capacity: usize, timeout: Duration) -> Self {
-        self.page_queue_capacity = capacity;
+        self.page_queue_capacity = Some(capacity);
         self.page_queue_timeout = timeout;
         self
     }
@@ -384,11 +385,11 @@ impl App {
             #[cfg(not(feature = "v8"))]
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(self.page_concurrency)),
-            queue_slots: Semaphore::new(if self.page_concurrency == 0 {
-                0
+            queue_slots: if self.page_concurrency == 0 {
+                Some(Semaphore::new(0))
             } else {
-                self.page_queue_capacity
-            }),
+                self.page_queue_capacity.map(Semaphore::new)
+            },
             queue_timeout: self.page_queue_timeout,
             blocking_slots: Arc::new(Semaphore::new(self.page_concurrency)),
             #[cfg(not(feature = "v8"))]
@@ -420,7 +421,7 @@ struct Settings {
     #[cfg(not(feature = "v8"))]
     initialized: Mutex<bool>,
     render_slots: Arc<Semaphore>,
-    queue_slots: Semaphore,
+    queue_slots: Option<Semaphore>,
     queue_timeout: Duration,
     blocking_slots: Arc<Semaphore>,
     #[cfg(not(feature = "v8"))]
@@ -471,7 +472,9 @@ impl Site {
         let _waiting = self
             .0
             .queue_slots
-            .try_acquire()
+            .as_ref()
+            .map(Semaphore::try_acquire)
+            .transpose()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         tokio::time::timeout(self.0.queue_timeout, slots.clone().acquire_owned())
             .await
@@ -810,7 +813,7 @@ mod tests {
             #[cfg(not(feature = "v8"))]
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(1)),
-            queue_slots: Semaphore::new(1),
+            queue_slots: Some(Semaphore::new(1)),
             queue_timeout: Duration::from_millis(50),
             blocking_slots: Arc::new(Semaphore::new(1)),
             #[cfg(not(feature = "v8"))]
@@ -1132,6 +1135,37 @@ mod tests {
                 assert_eq!(third.await.unwrap().status(), StatusCode::OK);
                 assert_eq!(calls.load(Ordering::SeqCst), 3);
             });
+    }
+
+    #[tokio::test]
+    async fn default_queue_admits_a_hundred_simultaneous_pages() {
+        use futures_util::FutureExt;
+        use tower::ServiceExt;
+
+        let gate = Arc::new(Semaphore::new(0));
+        let handler_gate = gate.clone();
+        let router = App::new("en", ASSETS)
+            .page_concurrency(1)
+            .page("/", move |page: Page| {
+                let gate = handler_gate.clone();
+                async move {
+                    let _gate = gate.acquire().await.unwrap();
+                    drop(page);
+                    StatusCode::OK
+                }
+            })
+            .into_router(Url::parse("https://example.test").unwrap());
+
+        let mut pending = Vec::new();
+        for _ in 0..100 {
+            let mut response = Box::pin(router.clone().oneshot(request("/", "text/html")));
+            assert!(response.as_mut().now_or_never().is_none());
+            pending.push(response);
+        }
+        gate.add_permits(1);
+        for response in pending {
+            assert_eq!(response.await.unwrap().status(), StatusCode::OK);
+        }
     }
 
     #[tokio::test]
