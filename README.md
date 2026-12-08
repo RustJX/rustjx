@@ -15,6 +15,20 @@ cargo rustjx dev
 
 Open [localhost:3000](http://localhost:3000). To change the home page, edit `app/page.tsx` and restart `cargo rustjx dev`.
 
+## Optional V8 renderer
+
+Enable the `v8` Cargo feature on your `rustjx` dependency, then select V8 when constructing the app:
+
+```rust
+fn main() -> std::io::Result<()> {
+    rustjx::app!().with_v8_workers(1)?.serve()
+}
+```
+
+Each worker owns one isolate and compiles the server bundle at startup. Each HTML render evaluates that compiled code in a fresh context, so module variables are local to the request. Pass `2` for two parallel HTML renders, subject to the app's page concurrency limit. Client navigation continues to use the JSON response path.
+
+The default app and the standalone `rustjx::render` function use Boa. The first V8 pool initializes the process-wide V8 platform. V8 runs inside the server executable. On the first build the V8 bindings download a native archive for the target platform. See the [rusty_v8 build instructions](https://github.com/denoland/rusty_v8#build-v8-from-source) for other targets.
+
 ## Documentation
 
 Learn how to add routes, load data, configure the server, and deploy your app in the [RustJX documentation](https://rustjx.com/docs).

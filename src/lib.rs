@@ -1,4 +1,4 @@
-//! Synchronous React SSR in a request-local Boa context.
+//! Synchronous React SSR with request-local JavaScript state.
 //! The application bundle must provide a global `rustjxRender(props)` function.
 
 mod app;
@@ -8,6 +8,8 @@ mod redirect;
 mod revalidation;
 mod server;
 mod transport;
+#[cfg(feature = "v8")]
+mod v8_renderer;
 
 pub use app::{App, Assets, Page, Site};
 pub use metadata::Metadata;

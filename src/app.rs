@@ -91,6 +91,8 @@ struct PageRoute(String);
 struct PageLocale(String);
 
 pub struct App {
+    #[cfg(feature = "v8")]
+    v8: Option<crate::v8_renderer::Pool>,
     pub(crate) default_address: &'static str,
     schema_version: String,
     engine: Router<Site>,
@@ -114,6 +116,8 @@ pub struct App {
 impl App {
     pub fn new(lang: &str, assets: Assets) -> Self {
         Self {
+            #[cfg(feature = "v8")]
+            v8: None,
             default_address: "127.0.0.1:3000",
             schema_version: String::new(),
             engine: Router::new()
@@ -186,6 +190,15 @@ impl App {
     pub fn client_cache(mut self, lifetime: Duration) -> Self {
         self.client_cache = lifetime;
         self
+    }
+
+    /// Use embedded V8 for HTML rendering. Each worker compiles the trusted server
+    /// bundle once and runs it in a fresh JavaScript context for every request.
+    /// Returns an error if a worker fails to start or the bundle cannot compile.
+    #[cfg(feature = "v8")]
+    pub fn with_v8_workers(mut self, count: usize) -> std::io::Result<Self> {
+        self.v8 = Some(crate::v8_renderer::Pool::new(self.assets.server, count)?);
+        Ok(self)
     }
 
     /// Maximum simultaneous extracted pages, including data loading and rendering.
@@ -355,6 +368,8 @@ impl App {
             ),
             client_assets: self.client_assets,
             revalidator: self.revalidator,
+            #[cfg(feature = "v8")]
+            v8: self.v8,
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(self.page_concurrency)),
             queue_slots: Semaphore::new(if self.page_concurrency == 0 {
@@ -386,6 +401,8 @@ struct Settings {
     build_id: String,
     client_assets: ClientAssets,
     revalidator: Revalidator,
+    #[cfg(feature = "v8")]
+    v8: Option<crate::v8_renderer::Pool>,
     initialized: Mutex<bool>,
     render_slots: Arc<Semaphore>,
     queue_slots: Semaphore,
@@ -403,6 +420,19 @@ struct Settings {
 pub struct Site(Arc<Settings>);
 
 impl Site {
+    fn submit_page(
+        self,
+        _html: bool,
+        work: impl FnOnce(HtmlWorker) + Send + 'static,
+    ) -> std::io::Result<()> {
+        #[cfg(feature = "v8")]
+        if let Some(pool) = self.0.v8.as_ref().filter(|_| _html) {
+            return pool.submit(move |runtime| work(HtmlWorker::V8(runtime)));
+        }
+        tokio::task::spawn_blocking(move || work(HtmlWorker::Boa(&self.0.initialized)));
+        Ok(())
+    }
+
     async fn acquire_page_slot(&self) -> Result<OwnedSemaphorePermit, StatusCode> {
         let slots = &self.0.render_slots;
         if let Ok(permit) = slots.clone().try_acquire_owned() {
@@ -612,7 +642,9 @@ impl Page {
             props,
         };
         let site = self.site;
-        // A cancelled request frees page admission even if Tokio cannot dequeue its job yet.
+        let dispatcher = site.clone();
+        let html_request = !self.wants_data;
+        // A cancelled request frees page admission even if its worker cannot dequeue the job yet.
         // Keep a separate slot until the submitted closure actually exits.
         let submission = site
             .0
@@ -622,7 +654,7 @@ impl Page {
             .await
             .expect("render submission semaphore is never closed");
         let (tx, rx) = oneshot::channel();
-        let job = Arc::new(Mutex::new(Some(move |tx: oneshot::Sender<Response>| {
+        let respond = move |tx: oneshot::Sender<Response>, worker: HtmlWorker| {
             let permit = self.permit;
             if tx.is_closed() {
                 return;
@@ -640,22 +672,8 @@ impl Page {
                     })
                     .map_err(server_error)
             } else {
-                // Boa's React symbols need one successful render before parallel use.
-                let mut initialized = site
-                    .0
-                    .initialized
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner());
-                if tx.is_closed() {
+                let Some(result) = worker.render(bundle, &input, &tx) else {
                     return;
-                }
-                let result = if *initialized {
-                    drop(initialized);
-                    render(bundle, &input)
-                } else {
-                    let first = render(bundle, &input);
-                    *initialized = first.is_ok();
-                    first
                 };
                 let script = &site.0.client_assets.script;
                 let stylesheet = &site.0.client_assets.stylesheet;
@@ -678,21 +696,59 @@ impl Page {
             };
             drop(permit);
             let _ = tx.send(response);
-        })));
+        };
+        let job = Arc::new(Mutex::new(Some(respond)));
         // Until a worker claims the closure, the request owns its permit and props.
         let queued = Arc::downgrade(&job);
-        tokio::task::spawn_blocking(move || {
+        let execute = move |worker: HtmlWorker| {
             let _submission = submission;
             if let Some(job) = queued.upgrade() {
                 let work = job.lock().unwrap().take();
                 if let Some(work) = work {
-                    work(tx);
+                    work(tx, worker);
                 }
             }
-        });
+        };
+        if let Err(error) = dispatcher.submit_page(html_request, execute) {
+            return server_error(error);
+        }
         let result = rx.await.unwrap_or_else(server_error);
         drop(job);
         result
+    }
+}
+
+enum HtmlWorker<'a> {
+    Boa(&'a Mutex<bool>),
+    #[cfg(feature = "v8")]
+    V8(&'a mut crate::v8_renderer::Runtime),
+}
+
+impl HtmlWorker<'_> {
+    fn render(
+        self,
+        bundle: &str,
+        props: &impl Serialize,
+        tx: &oneshot::Sender<Response>,
+    ) -> Option<Result<crate::RenderedPage, crate::RenderError>> {
+        match self {
+            Self::Boa(initialized) => {
+                // Initialize Boa's shared React symbols before parallel renders.
+                let mut initialized = initialized.lock().unwrap_or_else(|err| err.into_inner());
+                if tx.is_closed() {
+                    return None;
+                }
+                if *initialized {
+                    drop(initialized);
+                    return Some(render(bundle, props));
+                }
+                let first = render(bundle, props);
+                *initialized = first.is_ok();
+                Some(first)
+            }
+            #[cfg(feature = "v8")]
+            Self::V8(runtime) => Some(runtime.render(props)),
+        }
     }
 }
 
@@ -718,6 +774,8 @@ mod tests {
             build_id: ASSETS.compatibility_id("", "en", []),
             client_assets: ClientAssets::new(ASSETS),
             revalidator: Revalidator::new(),
+            #[cfg(feature = "v8")]
+            v8: None,
             initialized: Mutex::new(false),
             render_slots: Arc::new(Semaphore::new(1)),
             queue_slots: Semaphore::new(1),
@@ -815,19 +873,31 @@ mod tests {
 
     #[test]
     fn dropping_a_queued_page_releases_its_permit_before_the_worker_runs() {
+        check_cancelled_page(site());
+    }
+
+    #[cfg(feature = "v8")]
+    #[test]
+    fn dropping_a_page_queued_for_v8_releases_its_permit() {
+        let mut site = site();
+        Arc::get_mut(&mut site.0).unwrap().v8 =
+            Some(crate::v8_renderer::Pool::new(ASSETS.server, 1).unwrap());
+        check_cancelled_page(site);
+    }
+
+    fn check_cancelled_page(site: Site) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let site = site();
             let (entered, waiting) = oneshot::channel();
             let (release, stalled) = std::sync::mpsc::channel();
-            let worker = tokio::task::spawn_blocking(move || {
+            site.clone().submit_page(true, move |_| {
                 entered.send(()).unwrap();
                 stalled.recv_timeout(Duration::from_secs(5)).unwrap();
-            });
+            }).unwrap();
             waiting.await.unwrap();
             struct Cancelled(Arc<AtomicUsize>);
             impl Serialize for Cancelled {
@@ -854,7 +924,6 @@ mod tests {
             let mut live = Box::pin(page(&site).render((), Metadata::default()));
             tokio::select! { biased; _ = &mut live => panic!("worker is occupied"), _ = std::future::ready(()) => {} }
             release.send(()).unwrap();
-            worker.await.unwrap();
             assert_eq!(live.await.status(), StatusCode::OK);
             assert_eq!(calls.load(Ordering::Relaxed), 0);
         });
