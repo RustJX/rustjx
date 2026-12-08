@@ -1,3 +1,12 @@
+mod build;
+mod config;
+mod packages;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+fn error(message: impl Into<String>) -> Box<dyn std::error::Error> {
+    io::Error::other(message.into()).into()
+}
+
 use std::{
     env, fs,
     io::{self, Write},
@@ -32,7 +41,7 @@ struct Node {
     dependencies: Vec<String>,
 }
 
-const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx dev";
+const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx build\n       cargo rustjx dev\n       cargo rustjx esbuild [args...]";
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args().skip(1).collect();
@@ -52,10 +61,15 @@ fn main() -> ExitCode {
             println!("cargo-rustjx {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        [cmd] if cmd == "new" => prompt_name().and_then(|name| create(&name)),
+        [cmd] if cmd == "new" => prompt_name()
+            .map_err(Into::into)
+            .and_then(|name| create(&name)),
         [cmd, name] if cmd == "new" => create(name),
+        [cmd] if cmd == "build" => build::assets(packages::Dependencies::Installed),
+        [cmd, args @ ..] if cmd == "esbuild" => packages::esbuild()
+            .and_then(|bin| run(Command::new(bin).args(args)).map_err(Into::into)),
         [cmd] if cmd == "dev" => dev(),
-        _ => Err(io::Error::other(HELP)),
+        _ => Err(error(HELP)),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -90,7 +104,7 @@ fn run(command: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
-fn create(name: &str) -> io::Result<()> {
+fn create(name: &str) -> Result<()> {
     let target = Path::new(name);
     // Cargo validates package names and refuses an existing destination.
     run(Command::new("cargo").args(["new", "--bin", "--vcs", "none", "--", name]))?;
@@ -109,17 +123,26 @@ fn create(name: &str) -> io::Result<()> {
     ] {
         fs::write(target.join(path), contents)?;
     }
+    env::set_current_dir(target)?;
+    if let Err(cause) = build::assets(packages::Dependencies::Installed)
+        .and_then(|()| run(Command::new("cargo").arg("build")).map_err(Into::into))
+    {
+        return Err(error(format!(
+            "Project created at {}. Fix the setup error and rerun `cargo rustjx dev` there: {cause}",
+            target.display()
+        )));
+    }
     println!(
-        "\nCreated {}. To start your app:\n\n  cd {:?}\n  cargo rustjx dev\n\nEdit app/page.tsx to change your first page.",
+        "\nCreated {}. Run:\n\n  cd {:?}\n  cargo run\n\nAfter editing app/page.tsx, use cargo rustjx dev to rebuild and serve.",
         target.display(),
         target
     );
     Ok(())
 }
 
-// The engine crate ships the Bun builder. Use the exact dependency Cargo
+// Use the browser navigation runtime from the exact dependency Cargo
 // resolved for this app, including a workspace or locally patched engine.
-fn builder() -> io::Result<PathBuf> {
+fn navigation() -> io::Result<PathBuf> {
     let output = Command::new("cargo")
         .args([
             "metadata",
@@ -147,21 +170,12 @@ fn builder() -> io::Result<PathBuf> {
         .iter()
         .find(|pkg| pkg.name == "rustjx" && root.dependencies.contains(&pkg.id))
         .and_then(|pkg| pkg.manifest_path.parent())
-        .map(|dir| dir.join("react/build.ts"))
+        .map(|dir| dir.join("react/navigation.ts"))
         .ok_or_else(|| io::Error::other("This application must depend on rustjx."))
 }
 
-fn dev() -> io::Result<()> {
-    if !Path::new("app").is_dir()
-        || !Path::new("package.json").is_file()
-        || !Path::new("Cargo.toml").is_file()
-    {
-        return Err(io::Error::other(
-            "Run cargo rustjx dev from your RustJX application directory.",
-        ));
-    }
-    let build_script = builder()?;
-    run(Command::new("bun").arg("install"))?;
-    run(Command::new("bun").arg("run").arg(build_script))?;
-    run(Command::new("cargo").arg("run"))
+fn dev() -> Result<()> {
+    build::assets(packages::Dependencies::Install)?;
+    run(Command::new("cargo").arg("run"))?;
+    Ok(())
 }

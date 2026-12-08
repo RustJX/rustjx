@@ -6,13 +6,14 @@ Use a current stable Rust toolchain with the `rustfmt` component. From the root 
 
 ```sh
 cargo fmt --all --check
+cargo test --locked --manifest-path cli/Cargo.toml
 cargo test --locked
 cargo test --locked --no-default-features --features boa
 ```
 
-The Rust server, renderer and revalidation API live in `src/`. The React build tool, client router and page cache live in `react/`. The Rust checks run directly from this checkout. With Bun installed, run the client router regression tests with `bun test tests`.
+The Rust server, renderer and revalidation API live in `src/`. The native builder lives in `cli/src/`. The client router and page cache live in `react/`. The Rust checks run directly from this checkout. With Bun installed, run the client router regression tests with `bun test tests`.
 
-For changes to the React code, exercise the affected behavior in a RustJX application. From that application's directory, with Bun and its React, React DOM and esbuild dependencies installed, run `bun /path/to/rustjx/react/build.ts` using the path to your checkout. Rebuild the application's Rust binary to embed the new bundles. Include the steps you used to verify the change in your pull request.
+For changes to the React code, exercise the affected behavior in a RustJX application. Install the local CLI with `cargo install --locked --path cli`, then run `cargo rustjx build` from the application directory. Rebuild the application's Rust binary to embed the new bundles. Include the steps you used to verify the change in your pull request.
 
 ## Report a bug or propose a change
 

@@ -4,14 +4,16 @@ RustJX is a Rust framework for server-rendered React. Write pages and layouts in
 
 ## Getting started
 
-Install stable Rust and Bun, then run these commands to create and start your first app.
+Install stable Rust, then run these commands to create and start your first app.
 
 ```sh
 cargo install cargo-rustjx --locked
 cargo rustjx new my-app
 cd my-app
-cargo rustjx dev
+cargo run
 ```
+
+The CLI downloads the pinned standalone esbuild and starter React packages, verifies their checksums, and compiles your app. For projects with additional npm dependencies, install them with your preferred package manager before building.
 
 Open [localhost:3000](http://localhost:3000). To change the home page, edit `app/page.tsx` and restart `cargo rustjx dev`.
 
