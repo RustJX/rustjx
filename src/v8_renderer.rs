@@ -15,6 +15,18 @@ pub(crate) struct Pool(mpsc::Sender<Job>);
 
 impl Pool {
     pub(crate) fn new(bundle: &'static str, count: usize) -> io::Result<Self> {
+        Self::start(bundle, count, Runtime::new)
+    }
+
+    pub(crate) fn from_snapshot(bundle: &'static str, count: usize) -> io::Result<Self> {
+        Self::start(bundle, count, Runtime::from_snapshot)
+    }
+
+    fn start(
+        bundle: &'static str,
+        count: usize,
+        initialize: fn(&str) -> Result<Runtime, RenderError>,
+    ) -> io::Result<Self> {
         if count == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -32,7 +44,7 @@ impl Pool {
                 .name(format!("rustjx-v8-{n}"))
                 .stack_size(crate::SSR_STACK_SIZE)
                 .spawn(move || {
-                    let mut runtime = match Runtime::new(bundle) {
+                    let mut runtime = match initialize(bundle) {
                         Ok(runtime) => runtime,
                         Err(error) => {
                             let _ = started.send(Err(io::Error::other(error)));
@@ -64,17 +76,21 @@ impl Pool {
 
 pub(crate) struct Runtime {
     // Drop the persistent handle before disposing its isolate.
-    script: v8::Global<v8::UnboundScript>,
+    script: Option<v8::Global<v8::UnboundScript>>,
     isolate: v8::OwnedIsolate,
 }
 
 impl Runtime {
-    pub(crate) fn new(bundle: &str) -> Result<Self, RenderError> {
+    fn initialize_v8() {
         static INIT: Once = Once::new();
         INIT.call_once(|| {
             v8::V8::initialize_platform(v8::new_default_platform(1, false).make_shared());
             v8::V8::initialize();
         });
+    }
+
+    pub(crate) fn new(bundle: &str) -> Result<Self, RenderError> {
+        Self::initialize_v8();
         let mut isolate = v8::Isolate::new(Default::default());
         let script = {
             v8::scope!(let scope, &mut isolate);
@@ -100,7 +116,67 @@ impl Runtime {
             })?;
             v8::Global::new(tc, script)
         };
-        Ok(Self { script, isolate })
+        Ok(Self {
+            script: Some(script),
+            isolate,
+        })
+    }
+
+    fn from_snapshot(bundle: &str) -> Result<Self, RenderError> {
+        Self::initialize_v8();
+        let mut creator = v8::Isolate::snapshot_creator(None, None);
+        let initialized = {
+            v8::scope!(let scope, &mut creator);
+            let context = v8::Context::new(scope, Default::default());
+            let scope = &mut v8::ContextScope::new(scope, context);
+            v8::tc_scope!(let tc, scope);
+            let result = (|| {
+                let source =
+                    v8::String::new(tc, bundle).ok_or("server bundle exceeds V8 string limit")?;
+                let script = v8::Script::compile(tc, source, None)
+                    .ok_or("could not compile server bundle")?;
+                script.run(tc).ok_or("could not initialize server bundle")?;
+                let key = v8::String::new(tc, "rustjxRender").unwrap();
+                let render = context
+                    .global(tc)
+                    .get(tc, key.into())
+                    .ok_or("could not read rustjxRender")?;
+                v8::Local::<v8::Function>::try_from(render)
+                    .map_err(|_| "missing rustjxRender function")?;
+                Ok(())
+            })()
+            .map_err(|reason: &str| {
+                RenderError::Bundle(
+                    tc.message()
+                        .map(|m| m.get(tc).to_rust_string_lossy(tc))
+                        .unwrap_or_else(|| reason.to_owned()),
+                )
+            });
+            // A snapshot creator must always be consumed by create_blob, including
+            // after a script exception. Discard partially initialized application state.
+            let template = if result.is_ok() {
+                context
+            } else {
+                v8::Context::new(tc, Default::default())
+            };
+            tc.set_default_context(template);
+            result
+        };
+        let blob = creator.create_blob(v8::FunctionCodeHandling::Keep);
+        initialized?;
+        let blob =
+            blob.ok_or_else(|| RenderError::Bundle("could not snapshot server bundle".into()))?;
+        // Each render drops its entire context. Collect these short-lived objects
+        // sooner without limiting the old generation used by larger bundles.
+        const SNAPSHOT_YOUNG_GENERATION_BYTES: usize = 48 * 1024 * 1024;
+        let params = v8::Isolate::create_params()
+            .snapshot_blob(blob)
+            .set_max_young_generation_size_in_bytes(SNAPSHOT_YOUNG_GENERATION_BYTES);
+        let isolate = v8::Isolate::new(params);
+        Ok(Self {
+            script: None,
+            isolate,
+        })
     }
 
     pub(crate) fn render(&mut self, props: &impl Serialize) -> Result<RenderedPage, RenderError> {
@@ -109,9 +185,14 @@ impl Runtime {
         let context = v8::Context::new(scope, Default::default());
         let scope = &mut v8::ContextScope::new(scope, context);
         v8::tc_scope!(let tc, scope);
-        let script = v8::Local::new(tc, &self.script).bind_to_current_context(tc);
+        let script = self
+            .script
+            .as_ref()
+            .map(|script| v8::Local::new(tc, script).bind_to_current_context(tc));
         let result = (|| {
-            script.run(tc).ok_or("could not initialize server bundle")?;
+            if let Some(script) = script {
+                script.run(tc).ok_or("could not initialize server bundle")?;
+            }
             let name =
                 v8::String::new(tc, "rustjxRender").ok_or("could not allocate function name")?;
             let value = context

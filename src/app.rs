@@ -200,6 +200,18 @@ impl App {
         Ok(self)
     }
 
+    /// Initialize a deterministic server bundle once per worker, then restore
+    /// that template into a fresh V8 context for each HTML render. Module-level
+    /// initializers must be snapshot-compatible and independent of request time.
+    #[cfg(feature = "v8")]
+    pub fn with_v8_snapshot_workers(mut self, count: usize) -> std::io::Result<Self> {
+        self.v8 = Some(crate::v8_renderer::Pool::from_snapshot(
+            self.assets.server,
+            count,
+        )?);
+        Ok(self)
+    }
+
     /// Maximum simultaneous extracted pages, including data loading and rendering.
     pub fn page_concurrency(mut self, limit: usize) -> Self {
         self.page_concurrency = limit;

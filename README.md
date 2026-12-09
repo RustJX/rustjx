@@ -21,6 +21,18 @@ Open [localhost:3000](http://localhost:3000). To change the home page, edit `app
 
 RustJX uses embedded V8 by default. `rustjx::app!().serve()` starts one worker that compiles the server bundle once and reuses it across HTML requests. Each request gets a fresh JavaScript context. Client navigation loads JSON without running the renderer.
 
+For bundles with expensive, deterministic module initialization, enable a V8 startup snapshot.
+
+```rust
+fn main() -> std::io::Result<()> {
+    rustjx::app!().with_v8_snapshot_workers(1)?.serve()
+}
+```
+
+Each worker runs the bundle once at startup. Each HTML request restores its own JavaScript context from that initial state and calls `rustjxRender` with fresh props. The snapshot contains module-level values as they were at startup. Read the current time, generate random values, and construct native resources such as Intl formatters during rendering if they must be fresh or cannot be serialized by V8. Use the ordinary worker mode for bundles that require per-request module initialization.
+
+Snapshot workers give V8 a 48 MiB young-generation limit per isolate so it collects discarded request contexts sooner. The old generation can grow independently for longer-lived objects.
+
 For parallel HTML renders, set the worker count at startup. Each worker owns an isolate and its own compiled bundle, so increasing the count uses more memory. The app's page concurrency limit also applies.
 
 ```rust

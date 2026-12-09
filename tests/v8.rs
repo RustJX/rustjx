@@ -55,7 +55,11 @@ async fn get(app: &Router, path: &str, accept: &str) -> (StatusCode, String) {
 
 #[tokio::test]
 async fn v8_isolates_requests_and_keeps_navigation_and_hydration_compatible() {
-    for app in [app(BUNDLE), app(BUNDLE).with_v8_workers(2).unwrap()] {
+    for app in [
+        app(BUNDLE),
+        app(BUNDLE).with_v8_workers(2).unwrap(),
+        app(BUNDLE).with_v8_snapshot_workers(1).unwrap(),
+    ] {
         let pages = router(app);
         let requests = (0..12).map(|_| get(&pages, "/a%3Cb", "text/html"));
         for (status, html) in futures_util::future::join_all(requests).await {
@@ -82,12 +86,25 @@ async fn v8_isolates_requests_and_keeps_navigation_and_hydration_compatible() {
 #[test]
 fn rejects_empty_pools_and_invalid_scripts_at_startup() {
     assert!(app(BUNDLE).with_v8_workers(0).is_err());
+    assert!(app(BUNDLE).with_v8_snapshot_workers(0).is_err());
     let url = Url::parse("https://example.test/").unwrap();
     for error in [
         app("function {").try_into_router(url).err().unwrap(),
         app("function {").with_v8_workers(1).err().unwrap(),
+        app("function {").with_v8_snapshot_workers(1).err().unwrap(),
     ] {
         assert!(error.to_string().contains("SyntaxError"), "{error}");
+    }
+}
+
+#[test]
+fn snapshot_reports_initializer_errors_and_missing_renderer() {
+    for (source, message) in [
+        ("throw new Error('init failed')", "init failed"),
+        ("globalThis.rustjxRender = 12", "missing rustjxRender"),
+    ] {
+        let error = app(source).with_v8_snapshot_workers(1).err().unwrap();
+        assert!(error.to_string().contains(message), "{error}");
     }
 }
 
