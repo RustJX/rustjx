@@ -12,8 +12,8 @@ export default function Live({ renderedAt }: Props) {
       </nav>
       <h1>Live SSR</h1>
       <p>
-        This route has a Rust <code>page.rs</code> loader that is not session-independent,
-        so RustJX renders HTML on each request.
+        Routes with a Rust <code>page.rs</code> loader are not automatically prerendered.
+        This loader computes the timestamp at request time.
       </p>
       <div className="panel">
         <p>

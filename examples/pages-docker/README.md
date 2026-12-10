@@ -3,7 +3,7 @@
 Minimal RustJX app that runs without Bun:
 
 - `/` and `/about` — normal file pages (static HTML at build time)
-- `/live` — request-time SSR from a Rust loader
+- `/live` — Rust loader route (not automatically prerendered); timestamp is computed per request
 
 ## Local
 
