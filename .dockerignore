@@ -1,0 +1,5 @@
+.git
+**/target
+**/node_modules
+**/dist
+**/.rustjx-build.lock
