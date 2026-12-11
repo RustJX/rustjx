@@ -122,6 +122,7 @@ fn create(name: &str) -> Result<()> {
         ("app/style.css", include_str!("../template/style.css")),
         ("package.json", include_str!("../template/package.json")),
         ("tsconfig.json", include_str!("../template/tsconfig.json")),
+        ("README.md", include_str!("../template/README.md")),
         (".gitignore", "/node_modules/\n/target/\n/dist/\n"),
     ] {
         fs::write(target.join(path), contents)?;
