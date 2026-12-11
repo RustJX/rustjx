@@ -34,6 +34,8 @@ For a bug, include the RustJX revision, a small reproduction, the expected behav
 
 ## Submit a pull request
 
+Everyone taking part in the project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+
 Work on a branch and keep each pull request focused on one change. Explain its effect on applications, list the checks you ran and add a regression test when fixing a bug. Write code comments, documentation, commits and pull request text in English.
 
 Use `type(scope): description` for commits and pull request titles. Keep the title within 72 characters. For example, `fix(router): preserve query parameters on redirect`.
