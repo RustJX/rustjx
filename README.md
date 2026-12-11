@@ -1,6 +1,6 @@
 # RustJX
 
-[![rustjx on crates.io](https://img.shields.io/crates/v/rustjx?label=rustjx&style=flat)](https://crates.io/crates/rustjx) [![cargo-rustjx on crates.io](https://img.shields.io/crates/v/cargo-rustjx?label=cargo-rustjx&style=flat)](https://crates.io/crates/cargo-rustjx) [![RustJX guides](https://img.shields.io/badge/docs-guides-blue?style=flat)](https://rustjx.com/docs) [![MIT license](https://img.shields.io/badge/license-MIT-green?style=flat)](https://github.com/RustJX/rustjx/blob/main/LICENSE)
+[![rustjx on crates.io](https://img.shields.io/crates/v/rustjx?label=rustjx&style=flat)](https://crates.io/crates/rustjx) [![cargo-rustjx on crates.io](https://img.shields.io/crates/v/cargo-rustjx?label=cargo-rustjx&style=flat)](https://crates.io/crates/cargo-rustjx) [![RustJX guides](https://img.shields.io/badge/docs-guides-blue?style=flat)](https://rustjx.com/docs) [![MIT license](https://img.shields.io/badge/license-MIT-green?style=flat)](https://github.com/RustJX/rustjx/blob/main/LICENSE) [![Reviewed by Inkspect](https://inkspect.ai/brand/reviewed-by-inkspect.svg)](https://inkspect.ai/)
 
 RustJX is a Rust framework for server-rendered React. Write pages and layouts in TSX, load their data in Rust, and deploy the app as a single executable. The server sends HTML on the first request, and React handles navigation in the browser.
 
