@@ -4,6 +4,8 @@ version = "0.2.3"
 edition = "2024"
 description = "Create and run RustJX applications with Cargo."
 license = "MIT"
+homepage = "https://rustjx.com"
+documentation = "https://rustjx.com/docs"
 repository = "https://github.com/RustJX/rustjx"
 
 [dependencies]
