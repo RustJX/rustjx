@@ -30,6 +30,8 @@ For changes to the React code, exercise the affected behavior in a RustJX applic
 
 ## Report a bug or propose a change
 
+For questions, ideas and general conversation, use [GitHub Discussions](https://github.com/RustJX/rustjx/discussions) before opening an issue.
+
 For a bug, include the RustJX revision, a small reproduction, the expected behavior and the result you observed. For a feature request, describe what you want an application developer to be able to do. Use the private reporting instructions for suspected vulnerabilities. [Security policy](SECURITY.md)
 
 ## Submit a pull request
