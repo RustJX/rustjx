@@ -44,7 +44,7 @@ struct Node {
     dependencies: Vec<String>,
 }
 
-const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx build\n       cargo rustjx dev\n       cargo rustjx esbuild [args...]";
+const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx build\n       cargo rustjx dev\n       cargo rustjx esbuild [args...]\n\nCommands:\n  new [project-name]   Create a new RustJX application\n  build                Build the application's client assets\n  dev                  Build client assets, then run the application with cargo run\n  esbuild [args...]    Run the esbuild bundled with RustJX, passing it the arguments";
 
 fn main() -> ExitCode {
     let mut args: Vec<_> = env::args().skip(1).collect();
