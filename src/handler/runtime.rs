@@ -179,11 +179,21 @@ impl Handler {
     /// Run one buffered request {url, method?, headers?, body?: byte[]}.
     /// Returns {status, headers, body: byte[]} or a redacted error.
     pub async fn run(&self, input: Value) -> Result<Value> {
-        let permit = self
-            .slots
+        self.run_reserved(input, self.reserve()?).await
+    }
+
+    pub(super) fn reserve(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
+        self.slots
             .clone()
             .try_acquire_owned()
-            .map_err(|_| "handler busy")?;
+            .map_err(|_| "handler busy")
+    }
+
+    pub(super) async fn run_reserved(
+        &self,
+        input: Value,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<Value> {
         let handler = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;

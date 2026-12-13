@@ -1,7 +1,9 @@
 //! Experimental primitives for trusted server code. SSR never installs these globals.
+mod clone;
 mod crypto;
 #[cfg(feature = "postgres")]
 mod postgres;
+mod routes;
 mod runtime;
 mod web;
 pub use runtime::Handler;
@@ -20,6 +22,12 @@ pub fn install_web(scope: &mut v8::PinScope) -> Result<(), &'static str> {
     if global.set(scope, name.into(), function.into()) != Some(true) {
         return Err("cannot install binding");
     }
+    let key = v8::String::new(scope, "structuredClone").ok_or("missing clone binding")?;
+    let clone =
+        v8::Function::new(scope, clone::structured_clone).ok_or("missing clone callback")?;
+    if global.set(scope, key.into(), clone.into()) != Some(true) {
+        return Err("cannot install structuredClone");
+    }
     eval(scope, include_str!("crypto.js")).ok_or("cannot install Web Crypto")?;
     eval(scope, include_str!("web.js")).ok_or("cannot install Web APIs")?;
     Ok(())
@@ -36,6 +44,15 @@ mod tests {
         let scope = &mut v8::ContextScope::new(scope, context);
         install_web(scope).unwrap();
         let value = eval(scope,r#"
+          const src = {date:new Date(42), bytes:new Uint8Array([9])};
+          src.self = src;
+          const copy = structuredClone(src);
+          if (copy === src || copy.self !== copy || copy.date.getTime() !== 42 ||
+              copy.bytes === src.bytes || copy.bytes[0] !== 9) throw Error("clone failed");
+          let rejected = false;
+          try { new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array([255])); }
+          catch { rejected = true; }
+          if (!rejected) throw Error("invalid UTF-8 accepted");
           const u = new URL("../c?x=1", "https://example.com/a/b");
           u.searchParams.append("x","a b");
           const r = Response.json({ok:true},{headers:[["Set-Cookie","one=1"],["set-cookie","two=2"]]});

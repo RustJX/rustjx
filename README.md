@@ -113,3 +113,66 @@ The command field assumes a simple leading SQL verb. No cursors or COPY.
 To exercise the database test, set `RUSTJX_TEST_DATABASE_URL` to a disposable
 local database and run
 `cargo test --locked --features postgres transactions_and_bound_values -- --ignored`.
+
+### Mounting a TypeScript handler
+
+The optional `handlers` feature supports trusted server code only. Compile
+the entry using the native CLI and embed it in your Rust executable.
+Keep the output outside public assets. The CLI uses the pinned native
+esbuild binary and expects imported packages to be available during the build.
+
+```sh
+cargo rustjx server-bundle handlers/auth.ts target/private/auth.js
+```
+
+For [the Better Auth example](examples/better-auth/auth.ts), enable
+`postgres` (which includes `handlers`). In the Rust startup function,
+mount the handler on the existing app. Supply only the required environment
+values. Use a canonical public HTTPS origin and the provider callback
+`/api/auth/callback/github`.
+
+```rust,ignore
+use rustjx::handler::Handler;
+use std::env::var;
+
+let origin = var("BETTER_AUTH_URL")?;
+let auth = Handler::new(
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/private/auth.js")),
+    serde_json::json!({
+        "BASE_URL": origin,
+        "SECRET": var("BETTER_AUTH_SECRET")?,
+        "GITHUB_CLIENT_ID": var("GITHUB_CLIENT_ID")?,
+        "GITHUB_CLIENT_SECRET": var("GITHUB_CLIENT_SECRET")?,
+    }),
+)?
+.postgres(&var("AUTH_DATABASE_URL")?)?
+.allow_origin("https://github.com")?
+.allow_origin("https://api.github.com")?;
+let app = app.api("/api/auth/{*path}", auth.routes(&origin)?);
+```
+
+The HTTP adapter builds URLs from the configured origin, removes forwarding
+headers, preserves multiple cookies and limits buffered bodies to 1 MiB.
+Use a reverse proxy with request limits. Run migrations separately and
+configure persistent rate limiting for production. Request-local isolates
+do not share in-memory rate counters. This experimental runtime does not
+provide tenant isolation. Never pass customer projects or unreviewed code to it.
+
+#### Reproduce the OAuth integration test
+
+With Better Auth 1.7.30 available to the example's module resolver,
+compile the example and point the test at an **empty, disposable** local
+PostgreSQL database. The test creates tables in that database. The SQL
+fixture is only for the test. Use your installed version's migrations for
+application data.
+
+```sh
+cargo run --locked --manifest-path cli/Cargo.toml -- server-bundle examples/better-auth/auth.ts target/test-auth.js
+export RUSTJX_TEST_AUTH_BUNDLE="$PWD/target/test-auth.js"
+# Set RUSTJX_TEST_DATABASE_URL to the disposable database.
+cargo test --locked --features postgres --lib github_session -- --ignored
+```
+
+The test drives the app router, OAuth state persistence, callback and
+session lookup. A test-only script supplies GitHub responses. No provider
+credentials or network access are needed for the test.

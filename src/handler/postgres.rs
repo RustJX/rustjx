@@ -115,6 +115,7 @@ fn field(row: &Row, index: usize, ty: &Type) -> Option<Value> {
     }
     Some(match *ty {
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => read!(String),
+        Type::TEXT_ARRAY => read!(Vec<Option<String>>),
         Type::BOOL => read!(bool),
         Type::INT2 => read!(i16),
         Type::INT4 => read!(i32),

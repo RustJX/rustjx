@@ -15,12 +15,13 @@
   }
   class TextDecoder {
     constructor(label = "utf-8", options = {}) {
-      if (!/^utf-?8$/i.test(label) || options.fatal) throw new RangeError("Expected UTF-8");
+      if (!/^utf-?8$/i.test(label)) throw new RangeError("Expected UTF-8");
+      this.fatal = !!options.fatal;
       this.ignoreBOM = !!options.ignoreBOM;
     }
     decode(value, options = {}) {
       if (options.stream) throw new TypeError("Streaming is unavailable");
-      const text = native("decode", [...bytes(value)]);
+      const text = native(this.fatal ? "strictDecode" : "decode", [...bytes(value)]);
       return this.ignoreBOM ? text : text.replace(/^\uFEFF/, "");
     }
   }

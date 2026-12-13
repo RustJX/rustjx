@@ -47,6 +47,7 @@ fn convert(op: &str, data: Value) -> Option<Value> {
             )
         }
         "encode" => json!(data.as_str()?.as_bytes()),
+        "strictDecode" => json!(String::from_utf8(serde_json::from_value(data).ok()?).ok()?),
         "decode" => json!(String::from_utf8_lossy(
             &serde_json::from_value::<Vec<u8>>(data).ok()?
         )),
