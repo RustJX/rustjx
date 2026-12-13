@@ -176,3 +176,78 @@ cargo test --locked --features postgres --lib github_session -- --ignored
 The test drives the app router, OAuth state persistence, callback and
 session lookup. A test-only script supplies GitHub responses. No provider
 credentials or network access are needed for the test.
+
+### Optional Node endpoints
+
+Build each endpoint separately. The default `auto` mode selects native V8
+unless the bundled output imports a Node built-in, or the entry explicitly
+requests Node. The CLI uses the TypeScript syntax tree and esbuild metadata.
+It never starts Node to analyze code. Type-only imports and comments do
+not opt in. Each file can export a default function or named HTTP methods
+such as `GET` and `POST`. A named method takes precedence over the default.
+
+```sh
+cargo rustjx server-bundle examples/hybrid/native.ts target/private/native.js
+cargo rustjx server-bundle examples/hybrid/node.ts target/private/node.js
+```
+
+For dynamic dependencies, native addons and packages exposing different
+browser and Node implementations, select the runtime explicitly in the entry.
+
+```ts
+export const runtime = "nodejs";
+```
+
+The same modes are available as `--runtime=auto`, `--runtime=native` and
+`--runtime=nodejs` after the output path. A conflicting selection or a
+detected Node import in native mode fails the build. Automatic detection
+cannot infer every dependency on Node globals or computed imports. A
+failed native request is never retried in Node.
+
+Enable the opt-in `node-handlers` Cargo feature to mount mixed endpoints.
+`Handler::new` stays native-only and rejects Node bundles. Only use
+`Handler::auto` for reviewed server entries that may run with **full Node
+permissions**. The executable path is supplied by the Rust application.
+No request header, URL or query parameter chooses the runtime.
+
+```rust,ignore
+use rustjx::handler::Handler;
+use serde_json::json;
+
+let node = "/usr/bin/node";
+let native = Handler::auto(
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/private/native.js")),
+    json!({}), node,
+)?;
+let hash = Handler::auto(
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/target/private/node.js")),
+    json!({}), node,
+)?;
+let app = app
+    .api("/status", native.routes(&origin)?)
+    .api("/hash", hash.routes(&origin)?);
+```
+
+- Native routes and SSR run without a Node installation. A Node route
+  starts one private Node 22+ worker on its first request, reuses it
+  serially across calls and retires it after 30 seconds idle. Register a
+  fresh handler per endpoint. Clones share a worker and module globals.
+  Keep request-specific data out of globals.
+- Local code is compiled to CommonJS. External packages must be installed
+  in the application working directory and loadable via require. Top-level
+  await in bundled sources is unsupported. The worker starts with a cleared
+  process environment. Read explicitly passed configuration from the second
+  handler argument. Standard output is reserved for framed IPC. Application
+  logs are discarded. Frames are capped at 32 MiB in and 5 MiB out.
+- Each request has a 15-second execution budget including worker queueing.
+  A crashed or interrupted worker is discarded. The next request can
+  start a new one. The native fetch allowlist and native PostgreSQL grant
+  are unavailable to Node endpoints. Node can access the filesystem and
+  network with the service account's privileges. **Never load tenant code
+  into this host process.** Enforce tenant resource and network restrictions
+  outside the runtime in the deployment sandbox.
+
+To run the mixed-router and worker lifecycle tests, build the CLI, set
+`RUSTJX_TEST_CLI` to its absolute path and `RUSTJX_NODE_BIN` to the absolute
+Node executable path, then run
+`cargo test --locked --features node-handlers --lib handler::node -- --include-ignored`.

@@ -62,7 +62,9 @@
       try {
         if (input.body != null) input.body = Uint8Array.from(input.body);
         const req = new Request(input.url, input);
-        const res = await RustJXHandler.default(req, Object.freeze(env));
+        const fn = RustJXHandler[req.method] ?? RustJXHandler.default;
+        const res = typeof fn === "function" ? await fn(req, Object.freeze(env)) :
+          new Response(null, {status:405});
         if (!(res instanceof Response)) throw new TypeError("Expected Response");
         done = {value:{status:res.status, headers:[...res.headers], body:[...await res.bytes()]}};
       } catch {

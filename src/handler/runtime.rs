@@ -16,6 +16,8 @@ type Result<T> = std::result::Result<T, &'static str>;
 /// Use a single instance per route. Never load tenant bundles here.
 #[derive(Clone)]
 pub struct Handler {
+    #[cfg(feature = "node-handlers")]
+    pub(super) node: Option<super::node::NodeEndpoint>,
     source: Arc<str>,
     env: Arc<Value>,
     slots: Arc<Semaphore>,
@@ -74,8 +76,14 @@ impl Handler {
         if !env.is_object() {
             return Err("expected environment object");
         }
+        let source = source.into();
+        if source.starts_with(super::NODE_MARKER) {
+            return Err("Node bundle requires node-handlers and Handler::auto");
+        }
         Ok(Self {
-            source: source.into(),
+            #[cfg(feature = "node-handlers")]
+            node: None,
+            source,
             env: Arc::new(env),
             #[cfg(feature = "postgres")]
             db: None,
@@ -92,6 +100,10 @@ impl Handler {
 
     /// Grant one exact HTTPS origin. Redirects are never followed.
     pub fn allow_origin(mut self, origin: &str) -> Result<Self> {
+        #[cfg(feature = "node-handlers")]
+        if self.node.is_some() {
+            return Err("native grants cannot restrict Node handlers");
+        }
         let url = Url::parse(origin).map_err(|_| "invalid origin")?;
         if url.scheme() != "https" || url.origin().ascii_serialization() != origin {
             return Err("expected canonical HTTPS origin");
@@ -147,6 +159,10 @@ impl Handler {
     /// Expose a local PostgreSQL database to this trusted handler only.
     #[cfg(feature = "postgres")]
     pub fn postgres(mut self, dsn: &str) -> Result<Self> {
+        #[cfg(feature = "node-handlers")]
+        if self.node.is_some() {
+            return Err("native grants cannot restrict Node handlers");
+        }
         self.db =
             Some(super::postgres::local_config(dsn).ok_or("expected a local PostgreSQL address")?);
         Ok(self)
@@ -194,6 +210,10 @@ impl Handler {
         input: Value,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<Value> {
+        #[cfg(feature = "node-handlers")]
+        if let Some(node) = &self.node {
+            return node.run(&self.source, &self.env, input).await;
+        }
         let handler = self.clone();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;

@@ -1,8 +1,11 @@
 //! Experimental primitives for trusted server code. SSR never installs these globals.
 mod clone;
 mod crypto;
+#[cfg(feature = "node-handlers")]
+mod node;
 #[cfg(feature = "postgres")]
 mod postgres;
+const NODE_MARKER: &str = "// rustjx:runtime=nodejs\n";
 mod routes;
 mod runtime;
 mod web;
