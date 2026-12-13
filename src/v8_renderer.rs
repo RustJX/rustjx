@@ -84,6 +84,13 @@ pub(crate) struct Runtime {
 // group. A snapshot creator must not overlap another isolate startup.
 static ISOLATE_STARTUP: RwLock<()> = RwLock::new(());
 
+#[cfg(all(test, feature = "handlers"))]
+pub(crate) fn handler_isolate() -> v8::OwnedIsolate {
+    Runtime::initialize_v8();
+    let _startup = ISOLATE_STARTUP.read().unwrap_or_else(|e| e.into_inner());
+    v8::Isolate::new(Default::default())
+}
+
 impl Runtime {
     fn initialize_v8() {
         static INIT: Once = Once::new();

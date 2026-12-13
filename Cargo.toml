@@ -13,6 +13,7 @@ readme = "README.md"
 static_html_protocol = 1
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
 boa_engine = { version = "0.21", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -31,6 +32,7 @@ tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 
 [features]
+handlers = ["v8", "dep:base64"]
 default = ["v8"]
 boa = ["dep:boa_engine"]
 v8 = ["dep:v8"]

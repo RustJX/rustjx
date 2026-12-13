@@ -74,3 +74,12 @@ Learn how to add routes, load data, configure the server, and deploy your app in
 See the [contribution guide](CONTRIBUTING.md) to set up the engine and run its tests. To report a vulnerability, follow the [security policy](SECURITY.md).
 
 RustJX is available under the [MIT license](LICENSE).
+
+### Experimental handler runtime
+
+Enable the optional `handlers` feature to use `rustjx::handler::install_web`
+in a fresh V8 context for trusted server code. Page rendering does not install
+these globals. The initial subset includes buffered Request and Response,
+Headers with separate Set-Cookie values, URL and URLSearchParams, UTF-8 codecs
+and base64 helpers. Streams, multipart bodies and full browser compatibility
+are outside this subset. This API is not a security boundary.

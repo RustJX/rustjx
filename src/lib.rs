@@ -3,6 +3,8 @@
 
 mod app;
 mod assets;
+#[cfg(feature = "handlers")]
+pub mod handler;
 mod metadata;
 mod redirect;
 mod revalidation;
