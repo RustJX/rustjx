@@ -1,5 +1,7 @@
 //! Experimental primitives for trusted server code. SSR never installs these globals.
 mod crypto;
+#[cfg(feature = "postgres")]
+mod postgres;
 mod runtime;
 mod web;
 pub use runtime::Handler;

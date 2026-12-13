@@ -1,0 +1,31 @@
+(() => {
+  RustJX.postgres = () => ({
+    async connect() {
+      const id = await __dispatch("pg.connect", null);
+      let released = false;
+      return {
+        async query(sql, params = []) {
+          if (released) throw new Error("Client already released");
+          const result = await __dispatch("pg.query", {id,sql,params});
+          for (const row of result.rows) {
+            for (const name of result.dates) {
+              if (row[name] != null) row[name] = new Date(row[name]);
+            }
+          }
+          return result;
+        },
+        release() {
+          if (released) return;
+          released = true;
+          return __dispatch("pg.release", {id});
+        }
+      };
+    },
+    async query(sql, params) {
+      const client = await this.connect();
+      try { return await client.query(sql, params); }
+      finally { await client.release(); }
+    },
+    async end() {}
+  });
+})();

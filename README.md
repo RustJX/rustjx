@@ -98,3 +98,18 @@ with those hashes, and AES-GCM with 128 or 256-bit keys, 96-bit IVs and
 128-bit tags. Use a fresh unique IV for every encryption with a given key.
 Only raw non-extractable secret keys are accepted. Unsupported algorithms
 and usages reject. The isolate and its scripts must be trusted with all key material.
+
+Enable `postgres` and pass a dedicated, least-privileged DSN to
+`handler.postgres(dsn)?` to expose `RustJX.postgres()`. Only a literal loopback
+address or absolute Unix socket is supported, without TLS. The DSN stays in Rust.
+The trusted bundle can run arbitrary SQL as this role. Never grant this
+capability to untrusted code. The adapter implements connect, query and release
+for the Kysely PostgreSQL driver. Transactions must use one checked-out client.
+Connections are request-local, commands serialized, with up to four clients,
+1,024 rows and 1 MiB of serialized row data per query. Supported result types
+include text, booleans, integers (bigint as string), floats, JSON and timestamps.
+The command field assumes a simple leading SQL verb. No cursors or COPY.
+
+To exercise the database test, set `RUSTJX_TEST_DATABASE_URL` to a disposable
+local database and run
+`cargo test --locked --features postgres transactions_and_bound_values -- --ignored`.

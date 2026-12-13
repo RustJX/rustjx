@@ -21,6 +21,8 @@ pub struct Handler {
     slots: Arc<Semaphore>,
     origins: Vec<String>,
     http: reqwest::Client,
+    #[cfg(feature = "postgres")]
+    db: Option<tokio_postgres::Config>,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +77,8 @@ impl Handler {
         Ok(Self {
             source: source.into(),
             env: Arc::new(env),
+            #[cfg(feature = "postgres")]
+            db: None,
             slots: Arc::new(Semaphore::new(8)),
             origins: Vec::new(),
             http: reqwest::Client::builder()
@@ -140,7 +144,18 @@ impl Handler {
         )
     }
 
-    async fn dispatch(&self, job: Job) -> Value {
+    /// Expose a local PostgreSQL database to this trusted handler only.
+    #[cfg(feature = "postgres")]
+    pub fn postgres(mut self, dsn: &str) -> Result<Self> {
+        self.db =
+            Some(super::postgres::local_config(dsn).ok_or("expected a local PostgreSQL address")?);
+        Ok(self)
+    }
+    async fn dispatch(
+        &self,
+        job: Job,
+        #[cfg(feature = "postgres")] clients: &super::postgres::Connections,
+    ) -> Value {
         let value = match job.op.as_str() {
             "sleep" => {
                 if let Some(ms) = job.data.as_u64() {
@@ -151,6 +166,11 @@ impl Handler {
                 }
             }
             "fetch" => self.fetch(job.data).await,
+            #[cfg(feature = "postgres")]
+            op if op.starts_with("pg.") => match &self.db {
+                Some(config) => clients.execute(config, op, job.id, job.data).await,
+                None => None,
+            },
             _ => None,
         };
         json!({"id":job.id,"ok":value.is_some(),"value":value})
@@ -199,6 +219,12 @@ impl Handler {
             .set(tc, key.into(), func.into())
             .ok_or("binding failed")?;
         eval(tc, include_str!("runtime.js")).ok_or("runtime initialization")?;
+        #[cfg(feature = "postgres")]
+        let clients = super::postgres::Connections::default();
+        #[cfg(feature = "postgres")]
+        if self.db.is_some() {
+            eval(tc, include_str!("postgres.js")).ok_or("postgres initialization")?;
+        }
         eval(tc, &self.source).ok_or("bundle initialization")?;
         call(
             tc,
@@ -225,7 +251,11 @@ impl Handler {
                 .checked_sub(batch.jobs.len())
                 .ok_or("operation limit")?;
             for job in batch.jobs {
-                work.push(self.dispatch(job));
+                work.push(self.dispatch(
+                    job,
+                    #[cfg(feature = "postgres")]
+                    &clients,
+                ));
             }
             let result = tokio::runtime::Handle::current()
                 .block_on(async { timeout_at(deadline, work.next()).await })
