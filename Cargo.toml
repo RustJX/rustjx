@@ -30,9 +30,10 @@ v8 = { version = "158.0.0", optional = true }
 
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 
 [features]
-handlers = ["v8", "dep:base64"]
+handlers = ["v8", "dep:base64", "dep:reqwest", "tokio/time"]
 default = ["v8"]
 boa = ["dep:boa_engine"]
 v8 = ["dep:v8"]

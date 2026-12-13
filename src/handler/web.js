@@ -107,12 +107,64 @@
     [Symbol.iterator]() { return this.entries(); }
     forEach(fn, ctx) { for (const [k,v] of this) fn.call(ctx,v,k,this); }
   }
+  // Type checks used by Fetch clients. Streaming and multipart writes fail explicitly.
+  class ReadableStream {
+    constructor() { throw new TypeError("Streams are unavailable"); }
+  }
+  class FormData extends URLSearchParams {}
+  class Blob {
+    constructor(parts = [], {type = ""} = {}) {
+      const chunks = parts.map(p => p instanceof Blob ? p._bytes :
+        ArrayBuffer.isView(p) ? new Uint8Array(p.buffer, p.byteOffset, p.byteLength) :
+        p instanceof ArrayBuffer ? new Uint8Array(p) : new TextEncoder().encode(p));
+      this.size = chunks.reduce((n, c) => n + c.length, 0);
+      this.type = String(type).toLowerCase();
+      this._bytes = new Uint8Array(this.size);
+      let offset = 0;
+      for (const chunk of chunks) {
+        this._bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+    }
+    async arrayBuffer() { return this._bytes.slice().buffer; }
+    async text() { return new TextDecoder().decode(this._bytes); }
+  }
+  class File extends Blob {
+    constructor(parts, name, options) {
+      super(parts, options);
+      this.name = String(name);
+    }
+  }
+  class AbortSignal {
+    #listeners = new Set();
+    aborted = false;
+    addEventListener(name, fn) { if (name === "abort") this.#listeners.add(fn); }
+    removeEventListener(name, fn) { if (name === "abort") this.#listeners.delete(fn); }
+    throwIfAborted() { if (this.aborted) throw this.reason; }
+    _abort(reason) {
+      if (this.aborted) return;
+      this.aborted = true;
+      this.reason = reason;
+      for (const fn of this.#listeners) fn.call(this, {type:"abort"});
+      this.#listeners.clear();
+    }
+  }
+  class AbortController {
+    signal = new AbortSignal();
+    abort(reason = new Error("Aborted")) { this.signal._abort(reason); }
+  }
+  Object.assign(globalThis, {AbortController, AbortSignal, ReadableStream, Blob, File, FormData});
   class Body {
     constructor(body,headers) {
       this.headers = new Headers(headers);
       this.bodyUsed = false;
       this.body = null;
       if (body == null) return;
+      if (body instanceof FormData) throw new TypeError("Multipart is unavailable");
+      if (body instanceof Blob) {
+        if (body.type && !this.headers.has("content-type")) this.headers.set("content-type", body.type);
+        body = body._bytes;
+      }
       if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) this.body = bytes(body).slice();
       else {
         this.body = new TextEncoder().encode(body);
@@ -128,10 +180,11 @@
     async arrayBuffer() { return (await this.bytes()).buffer; }
     async text() { return new TextDecoder().decode(await this.bytes()); }
     async json() { return JSON.parse(await this.text()); }
+    async blob() { return new Blob([await this.bytes()], {type:this.headers.get("content-type") ?? ""}); }
     async formData() {
       if (!this.headers.get("content-type")?.startsWith("application/x-www-form-urlencoded"))
         throw new TypeError("Only URL encoded forms are supported");
-      return new URLSearchParams(await this.text());
+      return new FormData(await this.text());
     }
   }
   class Request extends Body {

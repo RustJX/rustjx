@@ -1,5 +1,7 @@
 //! Experimental primitives for trusted server code. SSR never installs these globals.
+mod runtime;
 mod web;
+pub use runtime::Handler;
 
 fn eval<'s>(scope: &mut v8::PinScope<'s, '_>, source: &str) -> Option<v8::Local<'s, v8::Value>> {
     let source = v8::String::new(scope, source)?;

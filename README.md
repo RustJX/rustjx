@@ -83,3 +83,12 @@ these globals. The initial subset includes buffered Request and Response,
 Headers with separate Set-Cookie values, URL and URLSearchParams, UTF-8 codecs
 and base64 helpers. Streams, multipart bodies and full browser compatibility
 are outside this subset. This API is not a security boundary.
+
+`Handler::new(source, env)` accepts a trusted IIFE with a
+`RustJXHandler.default(request, env)` export returning a Response or promise.
+`run` creates a fresh isolate, with at most eight active calls per handler,
+a 15-second deadline and 256 host operations. AsyncLocalStorage supports
+run and getStore. Timers are request-local. Fetch requires an explicit
+`allow_origin("https://example.com")` per origin and buffers up to 1 MiB.
+Aborting rejects the JS promise. In-flight I/O may continue until timeout
+or request completion. No background work is guaranteed after return.
