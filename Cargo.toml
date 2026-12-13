@@ -13,6 +13,7 @@ readme = "README.md"
 static_html_protocol = 1
 
 [dependencies]
+ring = { version = "0.17", optional = true }
 base64 = { version = "0.22", optional = true }
 boa_engine = { version = "0.21", optional = true }
 serde = { version = "1", features = ["derive"] }
@@ -33,7 +34,7 @@ tower = { version = "0.5", features = ["util"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 
 [features]
-handlers = ["v8", "dep:base64", "dep:reqwest", "tokio/time"]
+handlers = ["v8", "dep:ring", "dep:base64", "dep:reqwest", "tokio/time"]
 default = ["v8"]
 boa = ["dep:boa_engine"]
 v8 = ["dep:v8"]

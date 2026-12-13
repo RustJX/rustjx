@@ -1769,6 +1769,7 @@ dependencies = [
  "futures-util",
  "percent-encoding",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

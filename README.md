@@ -92,3 +92,9 @@ run and getStore. Timers are request-local. Fetch requires an explicit
 `allow_origin("https://example.com")` per origin and buffers up to 1 MiB.
 Aborting rejects the JS promise. In-flight I/O may continue until timeout
 or request completion. No background work is guaranteed after return.
+
+Web Crypto includes secure random values, UUID v4, SHA-256/384/512, HMAC
+with those hashes, and AES-GCM with 128 or 256-bit keys, 96-bit IVs and
+128-bit tags. Use a fresh unique IV for every encryption with a given key.
+Only raw non-extractable secret keys are accepted. Unsupported algorithms
+and usages reject. The isolate and its scripts must be trusted with all key material.

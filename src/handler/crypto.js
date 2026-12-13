@@ -1,0 +1,79 @@
+(() => {
+  const convert = globalThis.__rjxConvert;
+  function apply(op, args) {
+    const out = convert("crypto", JSON.stringify({op,...args}));
+    if (out === undefined) throw new TypeError("Crypto operation failed");
+    const result = JSON.parse(out);
+    return typeof result === "boolean" ? result : Uint8Array.from(result).buffer;
+  }
+  function bytes(x) {
+    if (ArrayBuffer.isView(x)) return [...new Uint8Array(x.buffer, x.byteOffset, x.byteLength)];
+    if (x instanceof ArrayBuffer) return [...new Uint8Array(x)];
+    throw new TypeError("Expected bytes");
+  }
+  const name = alg => String(alg?.name ?? alg).toUpperCase();
+  const keys = new WeakMap();
+  class CryptoKey {
+    constructor() { throw new TypeError("Illegal constructor"); }
+    get [Symbol.toStringTag]() { return "CryptoKey"; }
+  }
+  function operation(op, alg, key, data, signature) {
+    const raw = keys.get(key);
+    if (!raw || !key.usages.includes(op) || name(alg) !== key.algorithm.name)
+      throw new TypeError("Invalid key or usage");
+    if (name(alg) === "HMAC") {
+      return apply(op, {key:raw, hash:key.algorithm.hash.name, data:bytes(data),
+        signature:op === "verify" ? bytes(signature) : undefined});
+    }
+    if ((alg.tagLength ?? 128) !== 128) throw new TypeError("Expected 128-bit tag");
+    return apply(op, {key:raw, data:bytes(data), iv:bytes(alg.iv),
+      aad:alg.additionalData === undefined ? [] : bytes(alg.additionalData)});
+  }
+  const subtle = {
+    async digest(alg, data) { return apply("digest", {hash:name(alg),data:bytes(data)}); },
+    async importKey(format, data, alg, extractable, usages) {
+      const raw = bytes(data);
+      const algorithm = {name:name(alg), length:raw.length * 8};
+      let allowed;
+      if (algorithm.name === "HMAC") {
+        const hash = name(alg.hash);
+        if (!["SHA-256","SHA-384","SHA-512"].includes(hash) || !raw.length ||
+            (alg.length !== undefined && alg.length !== algorithm.length))
+          throw new TypeError("Unsupported HMAC key");
+        algorithm.hash = Object.freeze({name:hash});
+        allowed = ["sign","verify"];
+      } else if (algorithm.name === "AES-GCM" && [16,32].includes(raw.length)) {
+        allowed = ["encrypt","decrypt"];
+      } else throw new TypeError("Unsupported algorithm");
+      const use = Array.from(usages);
+      if (format !== "raw" || extractable || !use.length || use.some(u => !allowed.includes(u)))
+        throw new TypeError("Expected raw, non-extractable secret key");
+      const key = Object.freeze(Object.assign(Object.create(CryptoKey.prototype), {
+        type:"secret", extractable:false, algorithm:Object.freeze(algorithm), usages:Object.freeze(use)
+      }));
+      keys.set(key,raw);
+      return key;
+    },
+    async sign(alg,key,data) { return operation("sign",alg,key,data); },
+    async verify(alg,key,sig,data) { return operation("verify",alg,key,data,sig); },
+    async encrypt(alg,key,data) { return operation("encrypt",alg,key,data); },
+    async decrypt(alg,key,data) { return operation("decrypt",alg,key,data); }
+  };
+  function getRandomValues(view) {
+    if (![Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,
+          Uint32Array,BigInt64Array,BigUint64Array].some(t => view instanceof t))
+      throw new TypeError("Expected integer typed array");
+    if (view.byteLength > 65536) throw new RangeError("Random byte quota exceeded");
+    new Uint8Array(view.buffer,view.byteOffset,view.byteLength).set(
+      new Uint8Array(apply("random",{length:view.byteLength})));
+    return view;
+  }
+  function randomUUID() {
+    const b = getRandomValues(new Uint8Array(16));
+    b[6] = (b[6] & 15) | 64;
+    b[8] = (b[8] & 63) | 128;
+    const h = b.toHex();
+    return [h.slice(0,8),h.slice(8,12),h.slice(12,16),h.slice(16,20),h.slice(20)].join("-");
+  }
+  Object.assign(globalThis, {CryptoKey,crypto:{subtle,getRandomValues,randomUUID}});
+})();

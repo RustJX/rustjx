@@ -6,6 +6,7 @@ use url::Url;
 fn convert(op: &str, data: Value) -> Option<Value> {
     let get = |i: usize| data.get(i)?.as_str();
     Some(match op {
+        "crypto" => return super::crypto::apply(data),
         "url" => {
             let mut url = if let Some(base) = get(1) {
                 Url::parse(base).ok()?.join(get(0)?).ok()?

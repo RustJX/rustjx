@@ -1,4 +1,5 @@
 //! Experimental primitives for trusted server code. SSR never installs these globals.
+mod crypto;
 mod runtime;
 mod web;
 pub use runtime::Handler;
@@ -17,6 +18,7 @@ pub fn install_web(scope: &mut v8::PinScope) -> Result<(), &'static str> {
     if global.set(scope, name.into(), function.into()) != Some(true) {
         return Err("cannot install binding");
     }
+    eval(scope, include_str!("crypto.js")).ok_or("cannot install Web Crypto")?;
     eval(scope, include_str!("web.js")).ok_or("cannot install Web APIs")?;
     Ok(())
 }
