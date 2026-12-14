@@ -86,16 +86,24 @@ mod tests {
             const decrypted=await s.decrypt(algorithm,aes,encrypted);
             const ciphertext=hex(encrypted);
             new Uint8Array(encrypted)[0]^=1;
+            const verifyOnly=await s.importKey("raw",msg,{name:"HMAC",hash:"SHA-256"},false,["verify"]);
+            const hidden = {buffer:{value:new ArrayBuffer(0)},byteOffset:{value:0},byteLength:{value:1}};
+            const abc = Object.defineProperties(enc("_abc").subarray(1),hidden);
+            const view = Object.defineProperties(new DataView(enc("_abc").buffer,1),hidden);
+            if (hex(await s.digest("SHA-256",view)) !== hex(await s.digest("SHA-256",abc))) throw Error("view");
+            const random = Object.defineProperties(new Uint8Array(32),hidden);
+            if (crypto.getRandomValues(random) !== random) throw Error("random");
             let errors=0;
             for(const bad of [
                 ()=>s.decrypt(algorithm,aes,encrypted),
                 ()=>s.sign("HMAC",aes,msg),
+                ()=>s.sign("HMAC",verifyOnly,msg),
                 ()=>crypto.getRandomValues(new Uint8Array(65537)),
                 ()=>crypto.getRandomValues(new Float64Array(1)),
                 ()=>s.digest("MD5",msg),
             ]){try{await bad()}catch{errors++}}
             return Response.json([
-                hex(await s.digest("SHA-256",enc("abc"))),hex(mac),
+                hex(await s.digest("SHA-256",abc)),hex(mac),
                 await s.verify("HMAC",key,mac,msg),await s.verify("HMAC",key,mac,enc("bad")),
                 ciphertext,hex(decrypted),errors,/^.{14}4.{3}-[89ab].{16}$/.test(crypto.randomUUID())
             ]);
@@ -111,7 +119,7 @@ mod tests {
                 false,
                 "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
                 "00000000000000000000000000000000",
-                5,
+                6,
                 true
             ])
         );

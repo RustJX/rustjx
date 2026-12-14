@@ -30,7 +30,13 @@
       return [String(pair[0]), String(pair[1])];
     });
   }
+  let refreshParams;
   class URLSearchParams {
+    static {
+      refreshParams = (params, search) => {
+        params.#pairs = native("params", search.slice(1));
+      };
+    }
     #pairs;
     #change;
     constructor(init = "", change) {
@@ -60,8 +66,11 @@
     constructor(input,base) { this._set([String(input),base === undefined ? null : String(base)]); }
     _set(args) {
       this._url = native("url",args);
-      this.searchParams = new URLSearchParams(this.search, () => {
-        this._url = native("url",[this.href,null,"search",this.searchParams.toString()]);
+      if (this.searchParams) refreshParams(this.searchParams, this.search);
+      else Object.defineProperty(this, "searchParams", {
+        value: new URLSearchParams(this.search, () => {
+          this._url = native("url",[this.href,null,"search",this.searchParams.toString()]);
+        })
       });
     }
     static canParse(...args) { try { new URL(...args); return true; } catch { return false; } }
@@ -72,7 +81,7 @@
   for (const k of ["href","pathname","search","hash","protocol","host","hostname","port","origin","username","password"]) {
     Object.defineProperty(URL.prototype,k,{
       get() { return this._url[k]; },
-      set(value) { this._set(k === "href" ? [String(value)] : [this.href,null,k,String(value)]); }
+      set: k === "origin" ? undefined : function(value) { this._set(k === "href" ? [String(value)] : [this.href,null,k,String(value)]); }
     });
   }
   function name(key) {
@@ -80,18 +89,22 @@
     if (!/^[!#$%&'*+.^_|~\x60a-z0-9-]+$/.test(n)) throw new TypeError("Invalid header name");
     return n;
   }
+  function headerValue(value) {
+    const v = String(value);
+    if (/[^\t\x20-\x7e\x80-\xff]/.test(v)) throw new TypeError("Invalid header value");
+    return v.replace(/^[ \t]+|[ \t]+$/g, "");
+  }
   class Headers {
     #map = new Map();
     constructor(init = []) {
       for (const [k,v] of pairs(init)) this.append(k,v);
     }
     append(k,v) {
-      k = name(k); v = String(v);
-      if (/[^\t\x20-\x7e\x80-\xff]/.test(v)) throw new TypeError("Invalid header value");
+      k = name(k); v = headerValue(v);
       if (!this.#map.has(k)) this.#map.set(k,[]);
-      this.#map.get(k).push(v.trim());
+      this.#map.get(k).push(v);
     }
-    set(k,v) { this.delete(k); this.append(k,v); }
+    set(k,v) { this.#map.set(name(k), [headerValue(v)]); }
     get(k) { return this.#map.get(name(k))?.join(", ") ?? null; }
     getSetCookie() { return [...(this.#map.get("set-cookie") ?? [])]; }
     delete(k) { this.#map.delete(name(k)); }
@@ -145,7 +158,11 @@
       if (this.aborted) return;
       this.aborted = true;
       this.reason = reason;
-      for (const fn of this.#listeners) fn.call(this, {type:"abort"});
+      for (const fn of [...this.#listeners]) {
+        if (!this.#listeners.has(fn)) continue;
+        // A listener failure must not block cancellation of other operations.
+        try { fn.call(this, {type:"abort"}); } catch {}
+      }
       this.#listeners.clear();
     }
   }
@@ -182,7 +199,8 @@
     async json() { return JSON.parse(await this.text()); }
     async blob() { return new Blob([await this.bytes()], {type:this.headers.get("content-type") ?? ""}); }
     async formData() {
-      if (!this.headers.get("content-type")?.startsWith("application/x-www-form-urlencoded"))
+      const type = this.headers.get("content-type")?.split(";",1)[0].trim().toLowerCase();
+      if (type !== "application/x-www-form-urlencoded")
         throw new TypeError("Only URL encoded forms are supported");
       return new FormData(await this.text());
     }
@@ -194,7 +212,9 @@
       const url = new URL(src?.url ?? input);
       if (url.username || url.password) throw new TypeError("Credentials in URL");
       this.url = url.href;
-      this.method = String(init.method ?? src?.method ?? "GET").toUpperCase();
+      const method = String(init.method ?? src?.method ?? "GET");
+      const upper = method.toUpperCase();
+      this.method = ["DELETE","GET","HEAD","OPTIONS","POST","PUT"].includes(upper) ? upper : method;
       if (this.body && ["GET","HEAD"].includes(this.method)) throw new TypeError("Unexpected body");
       this.signal = init.signal ?? src?.signal;
     }
@@ -214,7 +234,9 @@
     static json(value,init) {
       const headers = new Headers(init?.headers);
       if (!headers.has("content-type")) headers.set("content-type","application/json");
-      return new Response(JSON.stringify(value),{...init,headers});
+      const body = JSON.stringify(value);
+      if (body === undefined) throw new TypeError("Expected a JSON value");
+      return new Response(body,{...init,headers});
     }
     static redirect(url,status = 302) {
       if (![301,302,303,307,308].includes(status)) throw new RangeError("Invalid redirect");
