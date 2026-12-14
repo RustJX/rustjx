@@ -4,10 +4,66 @@ use ring::{
 };
 use serde_json::{Value, json};
 
-pub(super) fn apply(input: Value) -> Option<Value> {
+// V8 private properties are not JS properties. Each permitted algorithm /
+// operation points at the same host-owned copy, collected with its CryptoKey.
+fn key_slot<'s>(
+    scope: &v8::PinScope<'s, '_>,
+    alg: &str,
+    usage: &str,
+) -> Option<v8::Local<'s, v8::Private>> {
+    match (alg, usage) {
+        ("SHA-256" | "SHA-384" | "SHA-512", "sign" | "verify")
+        | ("AES-GCM", "encrypt" | "decrypt") => {}
+        _ => return None,
+    }
+    let name = v8::String::new(scope, &format!("rustjx.crypto.{alg}.{usage}"))?;
+    Some(v8::Private::for_api(scope, Some(name)))
+}
+
+fn copy_bytes(view: v8::Local<v8::Uint8Array>) -> Option<Vec<u8>> {
+    let mut raw = vec![0; view.byte_length()];
+    (view.copy_contents(&mut raw) == raw.len()).then_some(raw)
+}
+
+pub(super) fn import_key<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    args: &v8::FunctionCallbackArguments,
+) -> Option<v8::Local<'s, v8::Object>> {
+    let raw = copy_bytes(v8::Local::try_from(args.get(1)).ok()?)?;
+    let alg = args.get(2).to_rust_string_lossy(scope);
+    let usages = args.get(3).to_rust_string_lossy(scope);
+    let len = raw.len();
+    if len == 0 || (alg == "AES-GCM" && !matches!(len, 16 | 32)) {
+        return None;
+    }
+    let store = v8::ArrayBuffer::new_backing_store_from_vec(raw).make_shared();
+    let buffer = v8::ArrayBuffer::with_backing_store(scope, &store);
+    let bytes = v8::Uint8Array::new(scope, buffer, 0, len)?;
+    let key = v8::Object::new(scope);
+    for usage in usages.split(',') {
+        let slot = key_slot(scope, &alg, usage)?;
+        if !key.set_private(scope, slot, bytes.into())? {
+            return None;
+        }
+    }
+    Some(key)
+}
+
+pub(super) fn apply(
+    scope: &mut v8::PinScope,
+    args: &v8::FunctionCallbackArguments,
+    input: Value,
+) -> Option<Value> {
     let bytes = |field: &str| serde_json::from_value::<Vec<u8>>(input.get(field)?.clone()).ok();
     let hash = || input.get("hash")?.as_str();
-    let op = input["op"].as_str()?;
+    let operation = args.get(2).to_rust_string_lossy(scope);
+    let op = operation.as_str();
+    let key_bytes = |alg: &str| {
+        let key = v8::Local::<v8::Object>::try_from(args.get(3)).ok()?;
+        let slot = key_slot(scope, alg, op)?;
+        let view = key.get_private(scope, slot)?;
+        copy_bytes(v8::Local::try_from(view).ok()?)
+    };
     match op {
         "random" => {
             let len = input["length"].as_u64()?;
@@ -34,7 +90,7 @@ pub(super) fn apply(input: Value) -> Option<Value> {
                 "SHA-512" => hmac::HMAC_SHA512,
                 _ => return None,
             };
-            let key = hmac::Key::new(alg, &bytes("key")?);
+            let key = hmac::Key::new(alg, &key_bytes(hash()?)?);
             let data = bytes("data")?;
             if op == "sign" {
                 Some(json!(hmac::sign(&key, &data).as_ref()))
@@ -45,7 +101,7 @@ pub(super) fn apply(input: Value) -> Option<Value> {
             }
         }
         "encrypt" | "decrypt" => {
-            let raw = bytes("key")?;
+            let raw = key_bytes("AES-GCM")?;
             let alg = match raw.len() {
                 16 => &aead::AES_128_GCM,
                 32 => &aead::AES_256_GCM,
@@ -71,6 +127,36 @@ pub(super) fn apply(input: Value) -> Option<Value> {
 mod tests {
     use super::*;
     use crate::handler::Handler;
+    #[tokio::test]
+    async fn opaque_keys_stay_out_of_serialized_arguments() {
+        let h = Handler::new(r#"const RustJXHandler={default:async()=>{
+            const s=crypto.subtle, original=JSON.stringify, calls=[];
+            JSON.stringify = function(value,...rest) {
+                const text=original(value,...rest);
+                calls.push(text);
+                return text;
+            };
+            const input=new Uint8Array(16).fill(73);
+            const hmac=await s.importKey("raw",input,{name:"HMAC",hash:"SHA-256"},false,["sign","verify"]);
+            const aes=await s.importKey("raw",input,"AES-GCM",false,["encrypt","decrypt"]);
+            const alg={name:"AES-GCM",iv:new Uint8Array(12)};
+            const msg=new Uint8Array([9]);
+            const mac=await s.sign("HMAC",hmac,msg);
+            input.fill(0);
+            if (!await s.verify("HMAC",hmac,mac,msg)) throw Error("key changed");
+            const cipher=await s.encrypt(alg,aes,msg);
+            await s.decrypt(alg,aes,cipher);
+            JSON.stringify=original;
+            if (calls.some(text=>text.includes("73,73,73,73") || text.includes('"key":')))
+                throw Error("key serialized");
+            const fake=Object.assign(Object.create(CryptoKey.prototype),hmac);
+            try { await s.sign("HMAC",fake,msg); } catch { return new Response("ok"); }
+            throw Error("forged key");
+        }}"#, json!({})).unwrap();
+        let out = h.run(json!({"url":"https://example.org"})).await.unwrap();
+        assert_eq!(out["body"], json!(b"ok"));
+    }
+
     #[tokio::test]
     async fn known_answers_and_rejections() {
         let h=Handler::new(r#"const RustJXHandler={default:async()=>{

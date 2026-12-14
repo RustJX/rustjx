@@ -166,7 +166,8 @@
         ArrayBuffer.isView(p) ? new Uint8Array(p.buffer, p.byteOffset, p.byteLength) :
         p instanceof ArrayBuffer ? new Uint8Array(p) : new TextEncoder().encode(p));
       this.size = chunks.reduce((n, c) => n + c.length, 0);
-      this.type = String(type).toLowerCase();
+      const mime = String(type);
+      this.type = /[^\x20-\x7e]/.test(mime) ? "" : mime.toLowerCase();
       this._bytes = new Uint8Array(this.size);
       let offset = 0;
       for (const chunk of chunks) {
@@ -267,7 +268,8 @@
       if (["CONNECT","TRACE","TRACK"].includes(upper)) throw new TypeError("Forbidden HTTP method");
       this.method = ["DELETE","GET","HEAD","OPTIONS","POST","PUT"].includes(upper) ? upper : method;
       if (this.body && ["GET","HEAD"].includes(this.method)) throw new TypeError("Unexpected body");
-      this.signal = init.signal ?? src?.signal;
+      const signal = init.signal;
+      this.signal = signal === undefined ? src?.signal : signal ?? new AbortSignal();
       // Transfer only after all constructor checks and option reads succeed.
       if (replacement == null && src?.body != null) src.bodyUsed = true;
     }
