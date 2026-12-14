@@ -107,9 +107,11 @@ address or absolute Unix socket is supported, without TLS. The DSN stays in Rust
 The trusted bundle can run arbitrary SQL as this role. Never grant this
 capability to untrusted code. The adapter implements connect, query and release
 for the Kysely PostgreSQL driver. Transactions must use one checked-out client.
-Connections are request-local, commands serialized, with up to four clients,
+Commands run in order per client. Each request allows up to four clients,
 1,024 rows and 1 MiB of serialized row data per query. Supported result types
 include text, booleans, integers (bigint as string), floats, JSON and timestamps.
+Unsupported result column types are rejected before execution. If multiple
+columns have the same name, only the last one is returned and checked.
 The command field assumes a simple leading SQL verb. A failed transaction
 reports ROLLBACK on COMMIT. Result limits reject with `RUSTJX_RESULT_LIMIT`.
 The statement may already have taken effect. Roll back an explicit transaction
@@ -118,6 +120,6 @@ a single server message over 1 MiB plus 64 KiB of protocol headroom closes
 the connection and sets `error.connectionClosed`. Release that client and
 obtain a new one. No cursors or COPY.
 
-To exercise the database test, set `RUSTJX_TEST_DATABASE_URL` to a disposable
+To exercise the database tests, set `RUSTJX_TEST_DATABASE_URL` to a disposable
 local database and run
-`cargo test --locked --features postgres transactions_and_bound_values -- --ignored`.
+`cargo test --locked --features postgres handler::postgres::tests -- --ignored`.
