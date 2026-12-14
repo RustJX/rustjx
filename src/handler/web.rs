@@ -1,5 +1,14 @@
 //! Buffered Fetch primitives for a trusted V8 context. Never installed in page renderers.
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine, alphabet,
+    engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD},
+};
+use url::quirks;
+
+const FORGIVING: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_allow_trailing_bits(true),
+);
 use serde_json::{Value, json};
 use url::Url;
 
@@ -15,7 +24,25 @@ fn convert(op: &str, data: Value) -> Option<Value> {
             if let Some(field) = get(2) {
                 let value = get(3)?;
                 match field {
-                    "pathname" => url.set_path(value),
+                    "protocol" => {
+                        let _ = quirks::set_protocol(&mut url, value);
+                    }
+                    "host" => {
+                        let _ = quirks::set_host(&mut url, value);
+                    }
+                    "hostname" => {
+                        let _ = quirks::set_hostname(&mut url, value);
+                    }
+                    "port" => {
+                        let _ = quirks::set_port(&mut url, value);
+                    }
+                    "username" => {
+                        let _ = quirks::set_username(&mut url, value);
+                    }
+                    "password" => {
+                        let _ = quirks::set_password(&mut url, value);
+                    }
+                    "pathname" => quirks::set_pathname(&mut url, value),
                     "search" => url.set_query(
                         (!value.is_empty()).then(|| value.strip_prefix('?').unwrap_or(value)),
                     ),
@@ -50,7 +77,7 @@ fn convert(op: &str, data: Value) -> Option<Value> {
             &serde_json::from_value::<Vec<u8>>(data).ok()?
         )),
         "btoa" => json!(STANDARD.encode(serde_json::from_value::<Vec<u8>>(data).ok()?)),
-        "atob" => json!(STANDARD.decode(data.as_str()?).ok()?),
+        "atob" => json!(FORGIVING.decode(data.as_str()?).ok()?),
         _ => return None,
     })
 }
