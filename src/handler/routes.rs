@@ -135,7 +135,15 @@ impl Handler {
         )
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
-        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+        .map_err(|err| {
+            if std::error::Error::source(&err)
+                .is_some_and(|cause| cause.is::<http_body_util::LengthLimitError>())
+            {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else {
+                bad
+            }
+        })?;
         let input = json!({"url":format!("{origin}{path}"),"method":parts.method.as_str(),
             "headers":headers,"body":(!body.is_empty()).then_some(body.as_ref())});
         let result = self
@@ -149,7 +157,9 @@ impl Handler {
         if out.body.len() > BODY_LIMIT {
             return Err(error);
         }
-        let body = if out.status == 304 {
+        let head = parts.method == axum::http::Method::HEAD;
+        let representation_length = out.status == 304 || (head && !matches!(out.status, 204 | 205));
+        let body = if matches!(out.status, 204 | 304) || (head && out.body.is_empty()) {
             // An exact size hint would make Axum insert Content-Length: 0 even
             // when the size of the selected representation is unknown.
             Body::from_stream(futures_util::stream::empty::<
@@ -168,8 +178,10 @@ impl Handler {
         );
         for (name, value) in out.headers {
             let key = HeaderName::try_from(name).map_err(|_| error)?;
-            // On a 304 this describes the selected representation, not the empty body.
-            if key == "content-length" && out.status == 304 && !nominated.contains("content-length")
+            // HEAD and 304 can report the size of the selected representation.
+            if key == "content-length"
+                && representation_length
+                && !nominated.contains("content-length")
             {
                 if !value.is_empty()
                     && value.bytes().all(|b| b.is_ascii_digit())
@@ -282,6 +294,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn head_and_no_content_have_distinct_length_rules() {
+        let handler = Handler::new(
+            r#"const RustJXHandler={default:r=>{
+            const headers = {"content-length":"123"};
+            if (r.url.endsWith("/hop")) headers.connection = "Content-Length";
+            return new Response(null,{status:r.url.endsWith("/empty") ? 204 : 200,headers});
+        }}"#,
+            json!({}),
+        )
+        .unwrap();
+        let app = router(handler);
+        for (method, path, status, length) in [
+            ("HEAD", "file", 200, Some("123")),
+            ("HEAD", "hop", 200, None),
+            ("GET", "empty", 204, None),
+            ("HEAD", "empty", 204, None),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(format!("/api/auth/{path}"))
+                .body(Body::empty())
+                .unwrap();
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), status);
+            assert_eq!(
+                res.headers()
+                    .get("content-length")
+                    .map(|v| v.to_str().unwrap()),
+                length
+            );
+            assert!(to_bytes(res.into_body(), 1).await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn http_adapter() {
         let handler=Handler::new(r#"const RustJXHandler={default:async r=>{
             if(r.url.endsWith("error")) throw Error("private");
@@ -307,6 +354,13 @@ mod tests {
             .body(Body::from(vec![0; BODY_LIMIT + 1]))
             .unwrap();
         assert_eq!(app.clone().oneshot(large).await.unwrap().status(), 413);
+        let stream = futures_util::stream::once(async {
+            Err::<axum::body::Bytes, _>(std::io::Error::other("read failed"))
+        });
+        let broken = Request::post("/api/auth/check")
+            .body(Body::from_stream(stream))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(broken).await.unwrap().status(), 400);
         let failure = app
             .oneshot(Request::get("/api/auth/error").body(Body::empty()).unwrap())
             .await

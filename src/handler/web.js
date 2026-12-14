@@ -1,5 +1,18 @@
 // Deliberately buffered subset. No system handles are exposed to the bundle.
 (() => {
+  const clone = globalThis.structuredClone;
+  globalThis.structuredClone = function structuredClone(value, options = undefined) {
+    if (!arguments.length) throw new TypeError("Expected a value");
+    if (options != null && typeof options !== "object" && typeof options !== "function")
+      throw new TypeError("Expected clone options");
+    const transfer = options?.transfer;
+    if (transfer !== undefined) {
+      if (transfer == null || typeof transfer === "string" || typeof transfer[Symbol.iterator] !== "function")
+        throw new TypeError("Expected a transfer list");
+      for (const _ of transfer) throw new TypeError("Transfers are unavailable");
+    }
+    return clone(value);
+  };
   const convert = globalThis.__rjxConvert;
   delete globalThis.__rjxConvert;
   function native(op, value) {

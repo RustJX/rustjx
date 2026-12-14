@@ -48,6 +48,13 @@ mod tests {
           src.self = src;
           const copy = structuredClone(src, undefined);
           if (structuredClone(42) !== 42) throw Error("clone without options");
+          for (const opts of [{},null,{transfer:[]},{transfer:new Set()}]) {
+            if (structuredClone(src,opts).bytes[0] !== 9) throw Error("empty clone options");
+          }
+          let transferred = false;
+          try { structuredClone(src,{transfer:[src.bytes.buffer]}); }
+          catch (e) { transferred = e instanceof TypeError; }
+          if (!transferred || src.bytes[0] !== 9) throw Error("unsupported transfer");
           if (copy === src || copy.self !== copy || copy.date.getTime() !== 42 ||
               copy.bytes === src.bytes || copy.bytes[0] !== 9) throw Error("clone failed");
           const fatal = new TextDecoder("utf-8",{fatal:true});
