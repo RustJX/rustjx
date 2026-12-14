@@ -360,6 +360,44 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires RUSTJX_NODE_BIN"]
+    async fn node_entry_binds_top_level_this_to_initial_exports() {
+        let h = Handler::auto(
+            r#"// rustjx:runtime=nodejs
+            "use strict";
+            if (this !== exports || this !== module.exports) throw Error("wrong receiver");
+            this.GET = () => new Response(Buffer.from("ok"));
+        "#,
+            json!({}),
+            executable(),
+        )
+        .unwrap();
+        let out = h.run(json!({"url":"https://example.test/"})).await.unwrap();
+        assert_eq!(out["body"], json!(b"ok"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_NODE_BIN"]
+    async fn node_response_requires_byte_chunks_within_the_total_limit() {
+        for chunks in [
+            r#"["not bytes"]"#,
+            r#"["x".repeat(1048577)]"#,
+            "[new Uint8Array(1048576), Buffer.from([1])]",
+            r#"[Object.defineProperty(new Uint8Array(1048577),"byteLength",{value:0})]"#,
+        ] {
+            let code = format!(
+                r#"{}exports.GET = () => new Response(new ReadableStream({{
+                start(c) {{ for (const chunk of {chunks}) c.enqueue(chunk); c.close(); }}
+            }}));"#,
+                super::super::NODE_MARKER
+            );
+            let h = Handler::auto(code, json!({}), executable()).unwrap();
+            let out = h.run(json!({"url":"https://example.test/"})).await;
+            assert_eq!(out.unwrap_err(), "node handler failed", "{chunks}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_NODE_BIN"]
     async fn node_copies_reused_stream_chunks() {
         let h = Handler::auto(
             r#"// rustjx:runtime=nodejs

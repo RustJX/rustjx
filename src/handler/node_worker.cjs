@@ -3,6 +3,10 @@ const { createConnection } = require("node:net");
 const { once } = require("node:events");
 const { join } = require("node:path");
 const { createRequire } = require("node:module");
+const { isUint8Array } = require("node:util").types;
+const byteLength = Object.getOwnPropertyDescriptor(
+  Object.getPrototypeOf(Uint8Array.prototype), "byteLength"
+).get;
 const limit = 1024 * 1024;
 let endpoint;
 let stage;
@@ -13,7 +17,7 @@ async function execute({source, input, env}) {
     const file = join(process.cwd(), "__rustjx_entry.cjs");
     const entry = { exports: {} };
     const load = new Function("module", "exports", "require", "__filename", "__dirname", source);
-    load(entry, entry.exports, createRequire(file), file, process.cwd());
+    Reflect.apply(load, entry.exports, [entry, entry.exports, createRequire(file), file, process.cwd()]);
     endpoint = entry.exports;
   }
   stage = "request";
@@ -42,9 +46,15 @@ async function execute({source, input, env}) {
   let length = 0;
   if (response.body) {
     for await (const chunk of response.body) {
-      length += chunk.byteLength;
-      if (length > limit) throw Error("Body limit");
-      chunks.push(Buffer.from(chunk));
+      if (!isUint8Array(chunk)) throw new TypeError("Expected response bytes");
+      // Check the view's real size before allocating, even if byteLength is shadowed.
+      const size = byteLength.call(chunk);
+      if (size > limit - length) throw Error("Body limit");
+      if (!size) continue;
+      const copy = Buffer.alloc(size);
+      copy.set(chunk);
+      chunks.push(copy);
+      length += size;
     }
   }
   return {status:response.status, headers, body:[...Buffer.concat(chunks)]};
