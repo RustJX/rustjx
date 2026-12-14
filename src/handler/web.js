@@ -202,7 +202,7 @@
       const type = this.headers.get("content-type")?.split(";",1)[0].trim().toLowerCase();
       if (type !== "application/x-www-form-urlencoded")
         throw new TypeError("Only URL encoded forms are supported");
-      return new FormData(await this.text());
+      return new FormData(native("params", await this.text()));
     }
   }
   class Request extends Body {
