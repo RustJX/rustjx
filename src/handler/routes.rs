@@ -48,6 +48,17 @@ fn transport_header(name: &str, nominated: &HashSet<String>) -> bool {
     )
 }
 
+// The URL parser removes these segments after Axum has already matched the route.
+fn dot_segment(segment: &str) -> bool {
+    matches!(segment.len(), 1..=6)
+        && matches!(
+            percent_encoding::percent_decode_str(segment)
+                .collect::<Vec<_>>()
+                .as_slice(),
+            b"." | b".."
+        )
+}
+
 impl Handler {
     /// Mount with App::api. The configured origin must match the public site URL.
     pub fn routes(self, origin: &str) -> Result<MethodRouter<crate::Site>, &'static str> {
@@ -73,7 +84,15 @@ impl Handler {
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let (parts, body) = req.into_parts();
         let path = parts.uri.path_and_query().ok_or(bad)?.as_str();
-        if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
+        if !path.starts_with('/')
+            || path.starts_with("//")
+            || parts.uri.path().contains('\\')
+            || parts.uri.path().split('/').any(dot_segment)
+            || matches!(
+                parts.method.as_str().to_ascii_uppercase().as_str(),
+                "CONNECT" | "TRACE" | "TRACK"
+            )
+        {
             return Err(bad);
         }
         let nominated = connection_fields(
@@ -130,7 +149,16 @@ impl Handler {
         if out.body.len() > BODY_LIMIT {
             return Err(error);
         }
-        let mut response = Response::new(Body::from(out.body));
+        let body = if out.status == 304 {
+            // An exact size hint would make Axum insert Content-Length: 0 even
+            // when the size of the selected representation is unknown.
+            Body::from_stream(futures_util::stream::empty::<
+                Result<axum::body::Bytes, std::convert::Infallible>,
+            >())
+        } else {
+            Body::from(out.body)
+        };
+        let mut response = Response::new(body);
         *response.status_mut() = StatusCode::from_u16(out.status).map_err(|_| error)?;
         let nominated = connection_fields(
             out.headers
@@ -140,7 +168,18 @@ impl Handler {
         );
         for (name, value) in out.headers {
             let key = HeaderName::try_from(name).map_err(|_| error)?;
-            if !transport_header(key.as_str(), &nominated) {
+            // On a 304 this describes the selected representation, not the empty body.
+            if key == "content-length" && out.status == 304 && !nominated.contains("content-length")
+            {
+                if !value.is_empty()
+                    && value.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(length) = value.parse::<u64>()
+                {
+                    response
+                        .headers_mut()
+                        .insert(key, HeaderValue::from(length));
+                }
+            } else if !transport_header(key.as_str(), &nominated) {
                 response.headers_mut().append(
                     key,
                     HeaderValue::try_from(header_bytes(&value).ok_or(error)?).map_err(|_| error)?,
@@ -198,6 +237,47 @@ mod tests {
         assert_eq!(
             to_bytes(res.into_body(), 1024).await.unwrap(),
             r#"["Example","a=1; b=2",null,null]"#
+        );
+    }
+
+    #[tokio::test]
+    async fn reject_normalized_dot_paths_and_preserve_304_metadata() {
+        let handler = Handler::new(
+            r#"const RustJXHandler={default:r=>{
+            const headers = {"content-length":"123"};
+            if (r.url.endsWith("/hop")) headers.connection = "Content-Length";
+            return new Response(null,{status:304,headers});
+        }}"#,
+            json!({}),
+        )
+        .unwrap();
+        let app = router(handler);
+        let get = |suffix: &str| {
+            app.clone().oneshot(
+                Request::get(format!("/api/auth/{suffix}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        for path in [
+            "../other",
+            "a/./b",
+            "a/%2E./b",
+            "%2e%2E/other",
+            ".%2e/other",
+        ] {
+            assert_eq!(get(path).await.unwrap().status(), 400, "{path}");
+        }
+        let res = get("a.b?next=/../").await.unwrap();
+        assert_eq!(res.status(), 304);
+        assert_eq!(res.headers()["content-length"], "123");
+        assert!(to_bytes(res.into_body(), 1).await.unwrap().is_empty());
+        assert!(
+            !get("hop")
+                .await
+                .unwrap()
+                .headers()
+                .contains_key("content-length")
         );
     }
 

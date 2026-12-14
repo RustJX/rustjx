@@ -35,7 +35,7 @@
     return id;
   }
   async function fetch(input, init) {
-    const req = new Request(input, init);
+    const req = new Request(input, init, 1024 * 1024);
     req.signal?.throwIfAborted();
     const body = [...await req.bytes()];
     req.signal?.throwIfAborted();

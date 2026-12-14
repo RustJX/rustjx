@@ -14,15 +14,19 @@
     encode(value = "") { return Uint8Array.from(native("encode", String(value).toWellFormed())); }
   }
   class TextDecoder {
+    #fatal;
+    #ignoreBOM;
+    get fatal() { return this.#fatal; }
+    get ignoreBOM() { return this.#ignoreBOM; }
     constructor(label = "utf-8", options = {}) {
       if (!/^utf-?8$/i.test(label)) throw new RangeError("Expected UTF-8");
-      this.fatal = !!options.fatal;
-      this.ignoreBOM = !!options.ignoreBOM;
+      this.#fatal = !!options.fatal;
+      this.#ignoreBOM = !!options.ignoreBOM;
     }
     decode(value, options = {}) {
       if (options.stream) throw new TypeError("Streaming is unavailable");
-      const text = native(this.fatal ? "strictDecode" : "decode", [...bytes(value)]);
-      return this.ignoreBOM ? text : text.replace(/^\uFEFF/, "");
+      const text = native(this.#fatal ? "strictDecode" : "decode", [...bytes(value)]);
+      return this.#ignoreBOM ? text : text.replace(/^\uFEFF/, "");
     }
   }
   function pairs(value) {
@@ -48,8 +52,17 @@
     append(k,v) { this.#pairs.push([String(k), String(v)]); this.#change?.(); }
     get(k) { return this.#pairs.find(([n]) => n === String(k))?.[1] ?? null; }
     getAll(k) { return this.#pairs.filter(([n]) => n === String(k)).map(p => p[1]); }
-    has(k) { return this.get(k) !== null; }
-    delete(k) { this.#pairs = this.#pairs.filter(([n]) => n !== String(k)); this.#change?.(); }
+    has(k,v) {
+      k = String(k);
+      if (v !== undefined) v = String(v);
+      return this.#pairs.some(([key,value]) => key === k && (v === undefined || value === v));
+    }
+    delete(k,v) {
+      k = String(k);
+      if (v !== undefined) v = String(v);
+      this.#pairs = this.#pairs.filter(([key,value]) => key !== k || (v !== undefined && value !== v));
+      this.#change?.();
+    }
     set(k,v) {
       const i = this.#pairs.findIndex(([n]) => n === String(k));
       this.#pairs = this.#pairs.filter(([n]) => n !== String(k));
@@ -85,10 +98,11 @@
       set: k === "origin" ? undefined : function(value) { this._set(k === "href" ? [String(value)] : [this.href,null,k,String(value)]); }
     });
   }
+  const token = /^[!#$%&'*+.^_|~\x60A-Za-z0-9-]+$/;
   function name(key) {
-    const n = String(key).toLowerCase();
-    if (!/^[!#$%&'*+.^_|~\x60a-z0-9-]+$/.test(n)) throw new TypeError("Invalid header name");
-    return n;
+    const n = String(key);
+    if (!token.test(n)) throw new TypeError("Invalid header name");
+    return n.toLowerCase();
   }
   function headerValue(value) {
     const v = String(value);
@@ -106,7 +120,10 @@
       this.#map.get(k).push(v);
     }
     set(k,v) { this.#map.set(name(k), [headerValue(v)]); }
-    get(k) { return this.#map.get(name(k))?.join(", ") ?? null; }
+    get(k) {
+      k = name(k);
+      return this.#map.get(k)?.join(k === "cookie" ? "; " : ", ") ?? null;
+    }
     getSetCookie() { return [...(this.#map.get("set-cookie") ?? [])]; }
     delete(k) { this.#map.delete(name(k)); }
     has(k) { return this.#map.has(name(k)); }
@@ -173,7 +190,7 @@
   }
   Object.assign(globalThis, {AbortController, AbortSignal, ReadableStream, Blob, File, FormData});
   class Body {
-    constructor(body,headers) {
+    constructor(body,headers,limit = Infinity) {
       this.headers = new Headers(headers);
       this.bodyUsed = false;
       this.body = null;
@@ -183,9 +200,21 @@
         if (body.type && !this.headers.has("content-type")) this.headers.set("content-type", body.type);
         body = body._bytes;
       }
-      if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) this.body = bytes(body).slice();
-      else {
-        this.body = new TextEncoder().encode(body);
+      if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) {
+        const view = bytes(body);
+        if (view.length > limit) throw new RangeError("Body limit");
+        this.body = view.slice();
+      } else {
+        const text = String(body);
+        if (limit !== Infinity) {
+          let length = 0;
+          for (const ch of text) {
+            const n = ch.codePointAt(0);
+            length += n < 128 ? 1 : n < 2048 ? 2 : n < 65536 ? 3 : 4;
+            if (length > limit) throw new RangeError("Body limit");
+          }
+        }
+        this.body = new TextEncoder().encode(text);
         if (!this.headers.has("content-type")) this.headers.set("content-type",
           body instanceof URLSearchParams ? "application/x-www-form-urlencoded;charset=UTF-8" : "text/plain;charset=UTF-8");
       }
@@ -203,18 +232,25 @@
       const type = this.headers.get("content-type")?.split(";",1)[0].trim().toLowerCase();
       if (type !== "application/x-www-form-urlencoded")
         throw new TypeError("Only URL encoded forms are supported");
-      return new FormData(native("params", await this.text()));
+      return new FormData(native("form", [...await this.bytes()]));
     }
   }
   class Request extends Body {
-    constructor(input, init = {}) {
+    constructor(input, init = {}, limit = Infinity) {
       const src = input instanceof Request ? input : undefined;
-      super(init.body ?? src?._copy(),init.headers ?? src?.headers);
+      let body = init.body;
+      if (body == null && src) {
+        if (src.bodyUsed) throw new TypeError("Body already used");
+        body = src.body;
+      }
+      super(body,init.headers ?? src?.headers,limit);
       const url = new URL(src?.url ?? input);
       if (url.username || url.password) throw new TypeError("Credentials in URL");
       this.url = url.href;
       const method = String(init.method ?? src?.method ?? "GET");
+      if (!token.test(method)) throw new TypeError("Invalid HTTP method");
       const upper = method.toUpperCase();
+      if (["CONNECT","TRACE","TRACK"].includes(upper)) throw new TypeError("Forbidden HTTP method");
       this.method = ["DELETE","GET","HEAD","OPTIONS","POST","PUT"].includes(upper) ? upper : method;
       if (this.body && ["GET","HEAD"].includes(this.method)) throw new TypeError("Unexpected body");
       this.signal = init.signal ?? src?.signal;

@@ -62,6 +62,10 @@ fn convert(op: &str, data: Value) -> Option<Value> {
                 "hash":url.fragment().filter(|s|!s.is_empty()).map(|s| format!("#{s}")).unwrap_or_default()
             })
         }
+        "form" => {
+            let bytes = serde_json::from_value::<Vec<u8>>(data).ok()?;
+            json!(url::form_urlencoded::parse(&bytes).collect::<Vec<_>>())
+        }
         "params" => {
             json!(url::form_urlencoded::parse(data.as_str()?.as_bytes()).collect::<Vec<_>>())
         }

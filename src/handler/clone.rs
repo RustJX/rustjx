@@ -18,7 +18,7 @@ pub(super) fn structured_clone(
     args: v8::FunctionCallbackArguments,
     mut rv: v8::ReturnValue,
 ) {
-    if args.length() != 1 {
+    if args.length() == 0 || (args.length() > 1 && !args.get(1).is_undefined()) {
         if let Some(message) = v8::String::new(scope, "Expected a single value without transfers") {
             let error = v8::Exception::type_error(scope, message);
             scope.throw_exception(error);

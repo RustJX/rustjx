@@ -6,10 +6,18 @@
       return {
         async query(sql, params = []) {
           if (released) throw new Error("Client already released");
-          const result = await __dispatch("pg.query", {id,sql,params});
+          // Serialize inside the query promise so unsupported values reject
+          // this call instead of interrupting the entire host job batch.
+          const values = JSON.parse(JSON.stringify(params, (_, value) => {
+            if (typeof value === "bigint" ||
+                (typeof value === "number" && !Number.isFinite(value))) return String(value);
+            return value;
+          }));
+          const result = await __dispatch("pg.query", {id,sql,params:values});
           if (result.limit) {
             const error = new Error("PostgreSQL result limit exceeded. The statement may already have taken effect.");
             error.code = "RUSTJX_RESULT_LIMIT";
+            error.connectionClosed = !!result.closed;
             throw error;
           }
           for (const row of result.rows) {
