@@ -158,7 +158,11 @@
       if (this.aborted) return;
       this.aborted = true;
       this.reason = reason;
-      for (const fn of this.#listeners) fn.call(this, {type:"abort"});
+      for (const fn of [...this.#listeners]) {
+        if (!this.#listeners.has(fn)) continue;
+        // A listener failure must not block cancellation of other operations.
+        try { fn.call(this, {type:"abort"}); } catch {}
+      }
       this.#listeners.clear();
     }
   }
@@ -208,7 +212,9 @@
       const url = new URL(src?.url ?? input);
       if (url.username || url.password) throw new TypeError("Credentials in URL");
       this.url = url.href;
-      this.method = String(init.method ?? src?.method ?? "GET").toUpperCase();
+      const method = String(init.method ?? src?.method ?? "GET");
+      const upper = method.toUpperCase();
+      this.method = ["DELETE","GET","HEAD","OPTIONS","POST","PUT"].includes(upper) ? upper : method;
       if (this.body && ["GET","HEAD"].includes(this.method)) throw new TypeError("Unexpected body");
       this.signal = init.signal ?? src?.signal;
     }

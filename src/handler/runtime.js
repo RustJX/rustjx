@@ -11,7 +11,7 @@
   }
 
   let sequence = 0, done;
-  const jobs = [], pending = new Map(), timers = new Set();
+  const jobs = [], cancelled = [], pending = new Map(), timers = new Set();
   function dispatch(op, data) {
     return new Promise((resolve, reject) => {
       const id = ++sequence;
@@ -19,13 +19,19 @@
       jobs.push({id, op, data});
     });
   }
+  function cancel(id) {
+    if (pending.delete(id)) cancelled.push(id);
+  }
+  function clearTimeout(id) {
+    if (timers.delete(id)) cancel(id);
+  }
   function setTimeout(fn, delay, ...args) {
     const sleep = dispatch("sleep", Math.max(0, Math.trunc(Number(delay) || 0)));
     const id = sequence;
     timers.add(id);
     sleep.then(() => {
       if (timers.delete(id)) fn(...args);
-    }).catch(() => { done = {failed:true}; });
+    }).catch(() => { done ??= {failed:true}; });
     return id;
   }
   async function fetch(input, init) {
@@ -36,10 +42,11 @@
     const task = dispatch("fetch", {
       url:req.url, method:req.method, headers:[...req.headers], body
     });
+    const id = sequence;
     let result, abort;
     try {
       result = req.signal ? await Promise.race([task, new Promise((_, reject) => {
-        abort = () => reject(req.signal.reason);
+        abort = () => { cancel(id); reject(req.signal.reason); };
         req.signal.addEventListener("abort", abort);
       })]) : await task;
     } finally { req.signal?.removeEventListener("abort", abort); }
@@ -48,10 +55,10 @@
   }
 
   Object.assign(globalThis, {
-    AsyncLocalStorage, setTimeout, clearTimeout:id => timers.delete(id), fetch,
+    AsyncLocalStorage, setTimeout, clearTimeout, fetch,
     queueMicrotask:fn => Promise.resolve().then(fn),
     RustJX:{}, __dispatch:dispatch,
-    __drain() { return JSON.stringify({jobs:jobs.splice(0), done}); },
+    __drain() { return JSON.stringify({jobs:jobs.splice(0), cancelled:cancelled.splice(0), done}); },
     __settle({id, ok, value}) {
       const task = pending.get(id);
       pending.delete(id);

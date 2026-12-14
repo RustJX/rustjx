@@ -90,5 +90,7 @@ are outside this subset. This API is not a security boundary.
 a 15-second deadline and 256 host operations. AsyncLocalStorage supports
 run and getStore. Timers are request-local. Fetch requires an explicit
 `allow_origin("https://example.com")` per origin and buffers up to 1 MiB.
-Aborting rejects the JS promise. In-flight I/O may continue until timeout
-or request completion. No background work is guaranteed after return.
+Aborting rejects the JS promise and cancels pending host work on the next
+drain. A remote server may already have received the request. No background
+work is guaranteed after return. When embedding in a custom Tokio runtime,
+set `thread_stack_size(rustjx::SSR_STACK_SIZE)` as the built-in server does.
