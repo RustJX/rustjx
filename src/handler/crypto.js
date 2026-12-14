@@ -12,10 +12,12 @@
     const buffer = get("buffer"), offset = get("byteOffset"), length = get("byteLength");
     return view => new Uint8Array(buffer.call(view), offset.call(view), length.call(view));
   }
-  const typedBytes = accessors(Object.getPrototypeOf(Uint8Array.prototype));
+  const typedArray = Object.getPrototypeOf(Uint8Array.prototype);
+  const typedKind = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag).get;
+  const typedBytes = accessors(typedArray);
   const dataBytes = accessors(DataView.prototype);
   function bytes(x) {
-    if (ArrayBuffer.isView(x)) return [...(x instanceof DataView ? dataBytes(x) : typedBytes(x))];
+    if (ArrayBuffer.isView(x)) return [...(typedKind.call(x) === undefined ? dataBytes(x) : typedBytes(x))];
     if (x instanceof ArrayBuffer) return [...new Uint8Array(x)];
     throw new TypeError("Expected bytes");
   }
@@ -33,7 +35,8 @@
       return apply(op, {key:raw, hash:key.algorithm.hash.name, data:bytes(data),
         signature:op === "verify" ? bytes(signature) : undefined});
     }
-    if ((alg.tagLength ?? 128) !== 128) throw new TypeError("Expected 128-bit tag");
+    const {tagLength = 128} = alg;
+    if (tagLength !== 128) throw new TypeError("Expected 128-bit tag");
     return apply(op, {key:raw, data:bytes(data), iv:bytes(alg.iv),
       aad:alg.additionalData === undefined ? [] : bytes(alg.additionalData)});
   }
@@ -68,8 +71,8 @@
     async decrypt(alg,key,data) { return operation("decrypt",alg,key,data); }
   };
   function getRandomValues(view) {
-    if (![Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,
-          Uint32Array,BigInt64Array,BigUint64Array].some(t => view instanceof t))
+    if (!["Int8Array","Uint8Array","Uint8ClampedArray","Int16Array","Uint16Array","Int32Array",
+          "Uint32Array","BigInt64Array","BigUint64Array"].includes(typedKind.call(view)))
       throw new TypeError("Expected integer typed array");
     const target = typedBytes(view);
     if (target.length > 65536) throw new RangeError("Random byte quota exceeded");

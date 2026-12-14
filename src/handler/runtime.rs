@@ -189,6 +189,14 @@ impl Handler {
     /// Run one buffered request {url, method?, headers?, body?: byte[]}.
     /// Returns {status, headers, body: byte[]} or a redacted error.
     pub async fn run(&self, input: Value) -> Result<Value> {
+        if let Some(body) = input.get("body").filter(|value| !value.is_null()) {
+            let bytes = body.as_array().ok_or("invalid body")?;
+            if bytes.len() > BODY_LIMIT
+                || !bytes.iter().all(|b| b.as_u64().is_some_and(|n| n <= 255))
+            {
+                return Err("invalid body");
+            }
+        }
         let permit = self
             .slots
             .clone()
@@ -338,6 +346,34 @@ mod tests {
             );
         }
     }
+    #[tokio::test]
+    async fn validate_bytes_before_conversion_and_fetch_before_dispatch() {
+        let handler = Handler::new(r#"const RustJXHandler={default:async r=>{
+            const headers = new Headers([["Cookie","a=1"],["cookie","b=2"],["X","1"],["X","2"]]);
+            if (new Request(r.url,{headers}).headers.get("cookie") !== "a=1; b=2" ||
+                headers.get("x") !== "1, 2") throw Error("headers");
+            for (const body of [new Uint8Array(1048577), new Blob([new Uint8Array(1048577)]), "é".repeat(524289)]) {
+              try { await fetch(r.url,{method:"POST",body}); }
+              catch (e) { if (e instanceof RangeError && e.message === "Body limit") continue; throw e; }
+              throw Error("oversized fetch");
+            }
+            return new Response(await r.bytes());
+        }}"#, json!({})).unwrap();
+        let run = |body: Value| {
+            handler.run(json!({"url":"https://example.test","method":"POST","body":body}))
+        };
+        for body in [
+            json!([256]),
+            json!([-1]),
+            json!([0.5]),
+            json!(["1"]),
+            json!("abc"),
+        ] {
+            assert_eq!(run(body).await, Err("invalid body"));
+        }
+        assert_eq!(run(json!([0, 255])).await.unwrap()["body"], json!([0, 255]));
+    }
+
     #[test]
     fn header_bytes_round_trip() {
         let bytes = b"\xa0\xe9\xff";

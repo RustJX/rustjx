@@ -93,9 +93,16 @@ mod tests {
             if (hex(await s.digest("SHA-256",view)) !== hex(await s.digest("SHA-256",abc))) throw Error("view");
             const random = Object.defineProperties(new Uint8Array(32),hidden);
             if (crypto.getRandomValues(random) !== random) throw Error("random");
+            Object.setPrototypeOf(view, null);
+            if (hex(await s.digest("SHA-256",view)) !== hex(await s.digest("SHA-256",abc))) throw Error("DataView");
+            Object.setPrototypeOf(random, null);
+            if (crypto.getRandomValues(random) !== random) throw Error("integer view");
+            const fake = Object.setPrototypeOf(new Float64Array(1),Uint8Array.prototype);
             let errors=0;
             for(const bad of [
                 ()=>s.decrypt(algorithm,aes,encrypted),
+                ()=>s.encrypt({...algorithm,tagLength:null},aes,msg),
+                ()=>crypto.getRandomValues(fake),
                 ()=>s.sign("HMAC",aes,msg),
                 ()=>s.sign("HMAC",verifyOnly,msg),
                 ()=>crypto.getRandomValues(new Uint8Array(65537)),
@@ -119,7 +126,7 @@ mod tests {
                 false,
                 "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
                 "00000000000000000000000000000000",
-                6,
+                8,
                 true
             ])
         );
