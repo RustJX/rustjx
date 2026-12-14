@@ -6,8 +6,16 @@
     const result = JSON.parse(out);
     return typeof result === "boolean" ? result : Uint8Array.from(result).buffer;
   }
+  // Use the view's internal slots even if callers shadow its public properties.
+  function accessors(proto) {
+    const get = name => Object.getOwnPropertyDescriptor(proto, name).get;
+    const buffer = get("buffer"), offset = get("byteOffset"), length = get("byteLength");
+    return view => new Uint8Array(buffer.call(view), offset.call(view), length.call(view));
+  }
+  const typedBytes = accessors(Object.getPrototypeOf(Uint8Array.prototype));
+  const dataBytes = accessors(DataView.prototype);
   function bytes(x) {
-    if (ArrayBuffer.isView(x)) return [...new Uint8Array(x.buffer, x.byteOffset, x.byteLength)];
+    if (ArrayBuffer.isView(x)) return [...(x instanceof DataView ? dataBytes(x) : typedBytes(x))];
     if (x instanceof ArrayBuffer) return [...new Uint8Array(x)];
     throw new TypeError("Expected bytes");
   }
@@ -63,9 +71,9 @@
     if (![Int8Array,Uint8Array,Uint8ClampedArray,Int16Array,Uint16Array,Int32Array,
           Uint32Array,BigInt64Array,BigUint64Array].some(t => view instanceof t))
       throw new TypeError("Expected integer typed array");
-    if (view.byteLength > 65536) throw new RangeError("Random byte quota exceeded");
-    new Uint8Array(view.buffer,view.byteOffset,view.byteLength).set(
-      new Uint8Array(apply("random",{length:view.byteLength})));
+    const target = typedBytes(view);
+    if (target.length > 65536) throw new RangeError("Random byte quota exceeded");
+    target.set(new Uint8Array(apply("random",{length:target.length})));
     return view;
   }
   function randomUUID() {
