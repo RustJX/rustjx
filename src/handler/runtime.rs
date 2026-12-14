@@ -1,8 +1,8 @@
 use super::{eval, install_web};
-use futures_util::{StreamExt, stream::FuturesUnordered};
+use futures_util::{StreamExt, future::abortable, stream::FuturesUnordered};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     sync::Semaphore,
     time::{Instant, timeout_at},
@@ -28,6 +28,7 @@ pub struct Handler {
 #[derive(Deserialize)]
 struct Batch {
     jobs: Vec<Job>,
+    cancelled: Vec<u64>,
     done: Option<Value>,
 }
 #[derive(Deserialize)]
@@ -42,6 +43,15 @@ struct Fetch {
     method: String,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+}
+
+// Fetch ByteString maps each HTTP byte to one JS code point.
+pub(super) fn header_string(value: &[u8]) -> String {
+    value.iter().copied().map(char::from).collect()
+}
+
+pub(super) fn header_bytes(value: &str) -> Option<Vec<u8>> {
+    value.chars().map(|c| u8::try_from(c).ok()).collect()
 }
 
 fn context(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: v8::ReturnValue) {
@@ -124,14 +134,14 @@ impl Handler {
             ) {
                 return None;
             }
-            builder = builder.header(k, v);
+            builder = builder.header(k, header_bytes(&v)?);
         }
         let mut res = builder.body(req.body).send().await.ok()?;
         let headers: Vec<_> = res
             .headers()
             .iter()
-            .map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
-            .collect::<Option<_>>()?;
+            .map(|(k, v)| (k.as_str().to_owned(), header_string(v.as_bytes())))
+            .collect();
         let mut body = Vec::new();
         while let Some(chunk) = res.chunk().await.ok()? {
             if body.len() + chunk.len() > BODY_LIMIT {
@@ -194,12 +204,27 @@ impl Handler {
         input: Value,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<Value> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        self.run_until(input, permit, deadline).await
+    }
+
+    async fn run_until(
+        &self,
+        input: Value,
+        permit: tokio::sync::OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<Value> {
         let handler = self.clone();
-        tokio::task::spawn_blocking(move || {
+        let mut worker = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            if Instant::now() >= deadline {
+                return Err("handler deadline");
+            }
             let mut isolate = crate::v8_renderer::handler_isolate();
+            if Instant::now() >= deadline {
+                return Err("handler deadline");
+            }
             let handle = isolate.thread_safe_handle();
-            let deadline = Instant::now() + Duration::from_secs(15);
             let watchdog = tokio::spawn(async move {
                 tokio::time::sleep_until(deadline).await;
                 handle.terminate_execution();
@@ -207,9 +232,15 @@ impl Handler {
             let result = handler.execute(&mut isolate, input, deadline);
             watchdog.abort();
             result
-        })
-        .await
-        .map_err(|_| "handler worker failed")?
+        });
+        match timeout_at(deadline, &mut worker).await {
+            Ok(result) => result.map_err(|_| "handler worker failed")?,
+            Err(_) => {
+                // Abort queued tasks. The watchdog interrupts an already running isolate.
+                worker.abort();
+                Err("handler deadline")
+            }
+        }
     }
 
     fn execute(
@@ -244,6 +275,7 @@ impl Handler {
 
         // Keep the isolate pinned to this worker. Only host futures use Tokio I/O.
         let mut work = FuturesUnordered::new();
+        let mut handles = HashMap::new();
         let mut budget = 256usize;
         loop {
             tc.perform_microtask_checkpoint();
@@ -261,17 +293,32 @@ impl Handler {
                 .checked_sub(batch.jobs.len())
                 .ok_or("operation limit")?;
             for job in batch.jobs {
-                work.push(self.dispatch(
+                let id = job.id;
+                let (task, handle) = abortable(self.dispatch(
                     job,
                     #[cfg(feature = "postgres")]
                     &clients,
                 ));
+                handles.insert(id, handle);
+                work.push(async move { (id, task.await) });
             }
-            let result = tokio::runtime::Handle::current()
-                .block_on(async { timeout_at(deadline, work.next()).await })
-                .map_err(|_| "handler deadline")?
-                .ok_or("unresolved promise")?;
-            call(tc, "__settle", result)?;
+            // Cancel before polling, including operations queued in this same batch.
+            for id in batch.cancelled {
+                if let Some(handle) = handles.remove(&id) {
+                    handle.abort();
+                }
+            }
+            loop {
+                let (id, result) = tokio::runtime::Handle::current()
+                    .block_on(async { timeout_at(deadline, work.next()).await })
+                    .map_err(|_| "handler deadline")?
+                    .ok_or("unresolved promise")?;
+                handles.remove(&id);
+                if let Ok(value) = result {
+                    call(tc, "__settle", value)?;
+                    break;
+                }
+            }
         }
     }
 }
@@ -301,6 +348,103 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn header_bytes_round_trip() {
+        let bytes = b"\xa0\xe9\xff";
+        assert_eq!(header_bytes(&header_string(bytes)).unwrap(), bytes);
+        assert!(header_bytes("世界").is_none());
+    }
+
+    #[test]
+    fn deadline_includes_blocking_queue() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let blocker =
+                tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(2)));
+            let h = Handler::new("", json!({})).unwrap();
+            let permit = h.slots.clone().try_acquire_owned().unwrap();
+            let result = h
+                .run_until(
+                    json!({}),
+                    permit,
+                    Instant::now() + Duration::from_millis(50),
+                )
+                .await;
+            tx.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            assert_eq!(result, Err("handler deadline"));
+        });
+    }
+
+    #[tokio::test]
+    async fn late_timer_error_preserves_completed_response() {
+        let h = Handler::new(
+            r#"const RustJXHandler={default(){
+            const res = new Response();
+            res.bytes = () => new Promise(resolve => setTimeout(() => {
+                resolve(new Uint8Array());
+                throw Error("late");
+            },0));
+            return res;
+        }}"#,
+            json!({}),
+        )
+        .unwrap();
+        assert_eq!(
+            h.run(json!({"url":"https://example.org"})).await.unwrap()["status"],
+            200
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_and_methods() {
+        let h = Handler::new(
+            r#"const RustJXHandler={default:async req=>{
+            const c = new AbortController();
+            c.signal.addEventListener("abort",()=>{throw Error("listener")});
+            const t = setTimeout(()=>{},16000);
+            const task = fetch(req.url,{signal:c.signal,method:"Custom"});
+            await Promise.resolve();
+            c.abort("cancelled");
+            try { await task; } catch(e) { if(e !== "cancelled") throw e; }
+            await new Promise(resolve=>setTimeout(resolve,1));
+            clearTimeout(t);
+            return new Response(req.method + new Request(req.url,{method:"post"}).method);
+        }}"#,
+            json!({}),
+        )
+        .unwrap();
+        let out = h
+            .run(json!({"url":"https://example.org","method":"Custom"}))
+            .await
+            .unwrap();
+        assert_eq!(out["body"], json!(b"CustomPOST"));
+        for code in [
+            "clearTimeout(setTimeout(()=>{},16000));",
+            "const t=setTimeout(()=>{},16000); setTimeout(()=>clearTimeout(t),1);",
+        ] {
+            let h = Handler::new(
+                format!(
+                    "const RustJXHandler={{default:()=>{{{code}return new Promise(()=>{{}})}}}}"
+                ),
+                json!({}),
+            )
+            .unwrap();
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                h.run(json!({"url":"https://example.org"})),
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, Err("unresolved promise"));
+        }
+    }
+
     #[tokio::test]
     async fn default_deny_and_stalled_promises() {
         let handler = Handler::new(
