@@ -120,8 +120,10 @@ reports ROLLBACK on COMMIT. Result limits reject with `RUSTJX_RESULT_LIMIT`.
 The statement may already have taken effect. Roll back an explicit transaction
 or check the outcome before retrying a write. To bound driver buffering,
 a single server message over 1 MiB plus 64 KiB of protocol headroom closes
-the connection and sets `error.connectionClosed`. Release that client and
-obtain a new one. No cursors or COPY.
+the connection. After a result limit or decoding error, the adapter spends
+up to 250 ms discarding up to 1,024 more rows. If the response is still
+incomplete, it closes the connection. When `error.connectionClosed` is true,
+release that client and obtain a new one. No cursors or COPY.
 
 To exercise the database tests, set `RUSTJX_TEST_DATABASE_URL` to a disposable
 local database and run
