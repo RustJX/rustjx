@@ -8,11 +8,19 @@
           if (released) throw new Error("Client already released");
           // Serialize inside the query promise so unsupported values reject
           // this call instead of interrupting the entire host job batch.
-          const values = JSON.parse(JSON.stringify(params, (_, value) => {
-            if (typeof value === "bigint" ||
-                (typeof value === "number" && !Number.isFinite(value))) return String(value);
-            return value;
-          }));
+          const values = params.map(param => {
+            let specialNumber = false;
+            const [value] = JSON.parse(JSON.stringify([param], function(key, v) {
+              // Date.toJSON runs first and would silently bind an invalid date as NULL.
+              if (v === null && this[key] instanceof Date) throw new TypeError("Invalid date");
+              if (typeof v === "bigint" || (typeof v === "number" && !Number.isFinite(v))) {
+                specialNumber = true;
+                return String(v);
+              }
+              return v;
+            }));
+            return {value, specialNumber};
+          });
           const result = await __dispatch("pg.query", {id,sql,params:values});
           if (result.limit) {
             const error = new Error("PostgreSQL result limit exceeded. The statement may already have taken effect.");

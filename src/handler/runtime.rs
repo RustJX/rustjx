@@ -157,8 +157,10 @@ impl Handler {
     /// Expose a local PostgreSQL database to this trusted handler only.
     #[cfg(feature = "postgres")]
     pub fn postgres(mut self, dsn: &str) -> Result<Self> {
-        self.db =
-            Some(super::postgres::local_config(dsn).ok_or("expected a local PostgreSQL address")?);
+        self.db = Some(
+            super::postgres::local_config(dsn)
+                .ok_or("expected a local PostgreSQL address with one port and no required TLS")?,
+        );
         Ok(self)
     }
     async fn dispatch(
