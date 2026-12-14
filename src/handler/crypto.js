@@ -16,10 +16,12 @@
   const typedKind = Object.getOwnPropertyDescriptor(typedArray, Symbol.toStringTag).get;
   const typedBytes = accessors(typedArray);
   const dataBytes = accessors(DataView.prototype);
+  const bufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
   function bytes(x) {
     if (ArrayBuffer.isView(x)) return [...(typedKind.call(x) === undefined ? dataBytes(x) : typedBytes(x))];
-    if (x instanceof ArrayBuffer) return [...new Uint8Array(x)];
-    throw new TypeError("Expected bytes");
+    // Validate the internal slot before Uint8Array can treat x as array-like.
+    bufferLength.call(x);
+    return [...new Uint8Array(x)];
   }
   const name = alg => String(alg?.name ?? alg).toUpperCase();
   const keys = new WeakMap();
@@ -31,7 +33,7 @@
     const raw = keys.get(key);
     if (!raw || !key.usages.includes(op) || name(alg) !== key.algorithm.name)
       throw new TypeError("Invalid key or usage");
-    if (name(alg) === "HMAC") {
+    if (key.algorithm.name === "HMAC") {
       return apply(op, {key:raw, hash:key.algorithm.hash.name, data:bytes(data),
         signature:op === "verify" ? bytes(signature) : undefined});
     }
