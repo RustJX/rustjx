@@ -13,6 +13,7 @@ readme = "README.md"
 static_html_protocol = 1
 
 [dependencies]
+http-body-util = { version = "0.1", optional = true }
 tokio-postgres = { version = "0.7", optional = true, features = ["with-chrono-0_4", "with-serde_json-1"] }
 chrono = { version = "0.4", optional = true, default-features = false, features = ["std"] }
 bytes = { version = "1", optional = true }
@@ -39,7 +40,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 [features]
 node-handlers = ["handlers", "tokio/process", "tokio/io-util"]
 postgres = ["handlers", "dep:tokio-postgres", "dep:chrono", "dep:bytes"]
-handlers = ["v8", "dep:ring", "dep:base64", "dep:reqwest", "tokio/time"]
+handlers = ["v8", "dep:http-body-util", "dep:ring", "dep:base64", "dep:reqwest", "tokio/time"]
 default = ["v8"]
 boa = ["dep:boa_engine"]
 v8 = ["dep:v8"]

@@ -1,5 +1,18 @@
 // Deliberately buffered subset. No system handles are exposed to the bundle.
 (() => {
+  const clone = globalThis.structuredClone;
+  globalThis.structuredClone = function structuredClone(value, options = undefined) {
+    if (!arguments.length) throw new TypeError("Expected a value");
+    if (options != null && typeof options !== "object" && typeof options !== "function")
+      throw new TypeError("Expected clone options");
+    const transfer = options?.transfer;
+    if (transfer !== undefined) {
+      if (transfer == null || typeof transfer === "string" || typeof transfer[Symbol.iterator] !== "function")
+        throw new TypeError("Expected a transfer list");
+      for (const _ of transfer) throw new TypeError("Transfers are unavailable");
+    }
+    return clone(value);
+  };
   const convert = globalThis.__rjxConvert;
   delete globalThis.__rjxConvert;
   function native(op, value) {
@@ -64,12 +77,14 @@
       this.#change?.();
     }
     set(k,v) {
-      const i = this.#pairs.findIndex(([n]) => n === String(k));
-      this.#pairs = this.#pairs.filter(([n]) => n !== String(k));
-      this.#pairs.splice(i < 0 ? this.size : i,0,[String(k),String(v)]);
+      k = String(k);
+      v = String(v);
+      const i = this.#pairs.findIndex(([n]) => n === k);
+      this.#pairs = this.#pairs.filter(([n]) => n !== k);
+      this.#pairs.splice(i < 0 ? this.size : i,0,[k,v]);
       this.#change?.();
     }
-    *entries() { for (const pair of this.#pairs) yield [...pair]; }
+    *entries() { for (let i = 0; i < this.size; i++) yield [...this.#pairs[i]]; }
     *keys() { for (const [k] of this) yield k; }
     *values() { for (const [,v] of this) yield v; }
     [Symbol.iterator]() { return this.entries(); }
@@ -145,7 +160,9 @@
   class FormData extends URLSearchParams {}
   class Blob {
     constructor(parts = [], {type = ""} = {}) {
-      const chunks = parts.map(p => p instanceof Blob ? p._bytes :
+      if (parts == null || typeof parts[Symbol.iterator] !== "function" || typeof parts === "string")
+        throw new TypeError("Expected iterable Blob parts");
+      const chunks = Array.from(parts, p => p instanceof Blob ? p._bytes :
         ArrayBuffer.isView(p) ? new Uint8Array(p.buffer, p.byteOffset, p.byteLength) :
         p instanceof ArrayBuffer ? new Uint8Array(p) : new TextEncoder().encode(p));
       this.size = chunks.reduce((n, c) => n + c.length, 0);
@@ -238,12 +255,9 @@
   class Request extends Body {
     constructor(input, init = {}, limit = Infinity) {
       const src = input instanceof Request ? input : undefined;
-      let body = init.body;
-      if (body == null && src) {
-        if (src.bodyUsed) throw new TypeError("Body already used");
-        body = src.body;
-      }
-      super(body,init.headers ?? src?.headers,limit);
+      const replacement = init.body;
+      if (replacement == null && src?.bodyUsed) throw new TypeError("Body already used");
+      super(replacement ?? src?.body,init.headers ?? src?.headers,limit);
       const url = new URL(src?.url ?? input);
       if (url.username || url.password) throw new TypeError("Credentials in URL");
       this.url = url.href;
@@ -254,8 +268,13 @@
       this.method = ["DELETE","GET","HEAD","OPTIONS","POST","PUT"].includes(upper) ? upper : method;
       if (this.body && ["GET","HEAD"].includes(this.method)) throw new TypeError("Unexpected body");
       this.signal = init.signal ?? src?.signal;
+      // Transfer only after all constructor checks and option reads succeed.
+      if (replacement == null && src?.body != null) src.bodyUsed = true;
     }
-    clone() { return new Request(this); }
+    clone() {
+      if (this.bodyUsed) throw new TypeError("Body already used");
+      return new Request(this, {body:this.body});
+    }
   }
   class Response extends Body {
     constructor(body = null, init = {}) {

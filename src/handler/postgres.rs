@@ -19,7 +19,10 @@ use tokio_postgres::{
 
 pub(super) fn local_config(dsn: &str) -> Option<Config> {
     let config = dsn.parse::<Config>().ok()?;
-    if !config.get_hostaddrs().is_empty() {
+    if !config.get_hostaddrs().is_empty()
+        || config.get_ports().len() > 1
+        || config.get_ssl_mode() == tokio_postgres::config::SslMode::Require
+    {
         return None;
     }
     match config.get_hosts() {
@@ -111,7 +114,8 @@ fn param_text(value: &Value, ty: &Type) -> String {
                 format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
             })
             .collect::<Vec<_>>();
-        return format!("{{{}}}", fields.join(","));
+        let separator = if *element == Type::BOX { ";" } else { "," };
+        return format!("{{{}}}", fields.join(separator));
     }
     match value {
         Value::String(s) => s.clone(),
@@ -264,11 +268,27 @@ async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
             _ => {}
         }
     }
-    let values: Vec<_> = params.iter().map(Param).collect();
+    if params.len() != stmt.params().len() {
+        return None;
+    }
+    let mut values = Vec::with_capacity(params.len());
+    for (param, ty) in params.iter().zip(stmt.params()) {
+        // Decimal strings preserve scalar and array numeric bindings. In JSON
+        // they would silently change the type of the original value.
+        if param.get("specialNumber")?.as_bool()?
+            && matches!(
+                *ty,
+                Type::JSON | Type::JSONB | Type::JSON_ARRAY | Type::JSONB_ARRAY
+            )
+        {
+            return None;
+        }
+        values.push(Param(param.get("value")?));
+    }
     let stream = client.query_raw(&stmt, values.iter()).await.ok()?;
     pin_mut!(stream);
     let mut rows = Vec::new();
-    let mut budget = Remaining(BODY_LIMIT);
+    let mut budget = Remaining(BODY_LIMIT - 2); // opening and closing brackets
     while let Some(row) = stream.try_next().await.ok()? {
         if rows.len() >= 1024 {
             return Some(json!({"limit":true}));
@@ -277,7 +297,9 @@ async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
         for (&name, &(i, ty)) in &columns {
             obj.insert(name.to_owned(), field(&row, i, ty)?);
         }
-        if serde_json::to_writer(&mut budget, &obj).is_err() {
+        if (!rows.is_empty() && std::io::Write::write_all(&mut budget, b",").is_err())
+            || serde_json::to_writer(&mut budget, &obj).is_err()
+        {
             return Some(json!({"limit":true}));
         }
         rows.push(obj);
@@ -318,6 +340,12 @@ mod tests {
     fn restrict_hosts() {
         assert!(local_config("postgres://u@127.0.0.1/db").is_some());
         assert!(local_config("host=example.com").is_none());
+        for dsn in [
+            "host=127.0.0.1 sslmode=require",
+            "host=127.0.0.1 port=5432,5433",
+        ] {
+            assert!(Handler::new("", json!({})).unwrap().postgres(dsn).is_err());
+        }
         assert!(local_config("host=127.0.0.1 hostaddr=203.0.113.1").is_none());
         assert!(local_config("host=127.0.0.1,example.com").is_none());
     }
@@ -343,6 +371,20 @@ mod tests {
             const t = typed.rows[0];
             if (t.i !== "9223372036854775807" || t.p !== Infinity || !Number.isNaN(t.n) || t.m !== -Infinity || t.a !== 3)
                 throw Error("bound numeric values");
+            for (const [sql,param] of [
+                ["select $1::jsonb", {v:1n}], ["select $1::json", [Infinity]],
+                ["select $1::jsonb", {nested:{x:NaN}}], ["select $1::timestamptz", new Date(NaN)]
+            ]) {
+                let failed = false;
+                try { await c.query(sql,[param]); } catch { failed = true; }
+                if (!failed) throw Error("silently coerced parameter");
+            }
+            const numeric = await c.query("select ($1::int8[])[1] n, ($2::float8[])[2] p, $3::jsonb j",
+                [[12n],[0,Infinity],{value:null}]);
+            if (numeric.rows[0].n !== "12" || numeric.rows[0].p !== Infinity || numeric.rows[0].j.value !== null)
+                throw Error("numeric arrays");
+            const boxes = await c.query("select cardinality($1::box[]) n", [["(1,1),(0,0)", "(4,4),(2,2)"]]);
+            if (boxes.rows[0].n !== 2) throw Error("box array");
             let rejectedQuery = false;
             try { await c.query("select $1::int8",[9223372036854775808n]); } catch { rejectedQuery = true; }
             if (!rejectedQuery) throw Error("int8 overflow");
@@ -353,12 +395,16 @@ mod tests {
             const {n,p,m,z} = floats.rows[0];
             if (!Number.isNaN(n) || p !== Infinity || m !== -Infinity || z !== null) throw Error("floats");
             for (const sql of ["insert into sample(data) select 'a' from generate_series(1,1025) returning data",
-                               "select repeat('a',1048576)"]) {
+                               "select repeat('a',1048576)",
+                               "select repeat('a',1048567) as x",
+                               "select repeat('a',524279) as x from generate_series(1,2)"]) {
                 let code;
                 try { await c.query(sql); } catch (e) { code = e.code; }
                 if (code !== "RUSTJX_RESULT_LIMIT") throw Error("limit");
             }
             if ((await c.query("select count(*) n from sample")).rows[0].n !== "1025") throw Error("write");
+            const exact = await c.query("select repeat('a',1048566) as x");
+            if (exact.rows[0].x.length !== 1048566) throw Error("exact row budget");
             let oversized = false;
             try { await c.query("select repeat('a',4194304)"); }
             catch(e) { oversized = e.code === "RUSTJX_RESULT_LIMIT" && e.connectionClosed; }

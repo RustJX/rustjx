@@ -26,7 +26,8 @@
     if (timers.delete(id)) cancel(id);
   }
   function setTimeout(fn, delay, ...args) {
-    const sleep = dispatch("sleep", Math.max(0, Math.trunc(Number(delay) || 0)));
+    // Web IDL long conversion maps non-finite delays to zero before serialization.
+    const sleep = dispatch("sleep", Math.max(0, delay | 0));
     const id = sequence;
     timers.add(id);
     sleep.then(() => {
