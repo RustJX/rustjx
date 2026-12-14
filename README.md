@@ -113,7 +113,10 @@ include text, booleans, integers (bigint as string), floats, JSON and timestamps
 The command field assumes a simple leading SQL verb. A failed transaction
 reports ROLLBACK on COMMIT. Result limits reject with `RUSTJX_RESULT_LIMIT`.
 The statement may already have taken effect. Roll back an explicit transaction
-or check the outcome before retrying a write. No cursors or COPY.
+or check the outcome before retrying a write. To bound driver buffering,
+a single server message over 1 MiB plus 64 KiB of protocol headroom closes
+the connection and sets `error.connectionClosed`. Release that client and
+obtain a new one. No cursors or COPY.
 
 To exercise the database test, set `RUSTJX_TEST_DATABASE_URL` to a disposable
 local database and run

@@ -1,13 +1,18 @@
 //! Request-local PostgreSQL clients for trusted handlers. No DSN crosses into JS.
+mod wire;
 use super::runtime::BODY_LIMIT;
 use bytes::BytesMut;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use futures_util::{TryStreamExt, pin_mut};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::Mutex;
 use tokio_postgres::{
-    Client, Config, NoTls, Row,
+    Client, Config, Row,
     config::Host,
     types::{Format, IsNull, Kind, ToSql, Type, to_sql_checked},
 };
@@ -25,10 +30,14 @@ pub(super) fn local_config(dsn: &str) -> Option<Config> {
     }
 }
 
-struct Connection(Client, tokio::task::JoinHandle<()>);
+struct Connection {
+    client: Client,
+    driver: tokio::task::JoinHandle<()>,
+    overflow: Arc<AtomicBool>,
+}
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.1.abort();
+        self.driver.abort();
     }
 }
 
@@ -48,14 +57,8 @@ impl Connections {
             if clients.len() >= 4 {
                 return None;
             }
-            let (client, driver) = config.connect(NoTls).await.ok()?;
-            let conn = Connection(
-                client,
-                tokio::spawn(async move {
-                    let _ = driver.await;
-                }),
-            );
-            conn.0
+            let conn = wire::connect(config).await?;
+            conn.client
                 .batch_execute("SET statement_timeout = '10s'; SET TIME ZONE 'UTC'")
                 .await
                 .ok()?;
@@ -69,12 +72,17 @@ impl Connections {
                 Some(Value::Null)
             }
             "pg.query" => {
-                query(
-                    &clients.get(&id)?.0,
+                let conn = clients.get(&id)?;
+                let result = query(
+                    &conn.client,
                     data["sql"].as_str()?,
                     data["params"].as_array()?,
                 )
-                .await
+                .await;
+                if conn.overflow.swap(false, Ordering::AcqRel) {
+                    return Some(json!({"limit":true, "closed":true}));
+                }
+                result
             }
             _ => None,
         }
@@ -93,6 +101,11 @@ fn param_text(value: &Value, ty: &Type) -> String {
             .map(|item| {
                 if item.is_null() {
                     return "NULL".to_owned();
+                }
+                // PostgreSQL uses one array type across all dimensions.
+                // A JSON array can itself be a scalar JSON/JSONB element.
+                if item.is_array() && !matches!(*element, Type::JSON | Type::JSONB) {
+                    return param_text(item, ty);
                 }
                 let text = param_text(item, element);
                 format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
@@ -171,12 +184,55 @@ fn field(row: &Row, index: usize, ty: &Type) -> Option<Value> {
     })
 }
 
+// Skip only leading trivia. PostgreSQL allows nested block comments.
+fn leading_command(mut sql: &str) -> Option<String> {
+    loop {
+        sql = sql.trim_start();
+        if let Some(line) = sql.strip_prefix("--") {
+            sql = line.split_once(['\r', '\n'])?.1;
+        } else if let Some(block) = sql.strip_prefix("/*") {
+            let mut depth = 1;
+            sql = block;
+            while depth != 0 {
+                let next = sql.find(['*', '/'])?;
+                sql = &sql[next..];
+                if let Some(rest) = sql.strip_prefix("/*") {
+                    depth += 1;
+                    sql = rest;
+                } else if let Some(rest) = sql.strip_prefix("*/") {
+                    depth -= 1;
+                    sql = rest;
+                } else {
+                    sql = &sql[1..];
+                }
+            }
+        } else {
+            return Some(
+                sql.split(|c: char| !c.is_ascii_alphabetic())
+                    .next()?
+                    .to_ascii_uppercase(),
+            );
+        }
+    }
+}
+
+// Count escaped JSON bytes without allocating a second copy of the row.
+struct Remaining(usize);
+impl std::io::Write for Remaining {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_sub(data.len())
+            .ok_or(std::io::ErrorKind::InvalidData)?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
-    let mut command = sql
-        .trim_start()
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()?
-        .to_ascii_uppercase();
+    let mut command = leading_command(sql)?;
     // RowStream exposes the affected count but drops the completion tag.
     // Probe on this same serialized connection before COMMIT clears the failed state.
     if matches!(command.as_str(), "COMMIT" | "END") {
@@ -211,7 +267,7 @@ async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
     let stream = client.query_raw(&stmt, values.iter()).await.ok()?;
     pin_mut!(stream);
     let mut rows = Vec::new();
-    let mut budget = BODY_LIMIT;
+    let mut budget = Remaining(BODY_LIMIT);
     while let Some(row) = stream.try_next().await.ok()? {
         if rows.len() >= 1024 {
             return Some(json!({"limit":true}));
@@ -220,10 +276,9 @@ async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
         for (&name, &(i, ty)) in &columns {
             obj.insert(name.to_owned(), field(&row, i, ty)?);
         }
-        let Some(remaining) = budget.checked_sub(serde_json::to_vec(&obj).ok()?.len()) else {
+        if serde_json::to_writer(&mut budget, &obj).is_err() {
             return Some(json!({"limit":true}));
-        };
-        budget = remaining;
+        }
         rows.push(obj);
     }
     Some(
@@ -245,6 +300,15 @@ mod tests {
             ),
             r#"{"a,b",NULL,"NULL","a\"b","a\\b"}"#
         );
+        assert_eq!(
+            param_text(&json!([[1, 2], [3, null]]), &Type::INT4_ARRAY),
+            r#"{{"1","2"},{"3",NULL}}"#
+        );
+        assert_eq!(
+            leading_command("-- COMMIT\r\n/* */ /* a /* b */ c */End;").as_deref(),
+            Some("END")
+        );
+        assert!(leading_command("/* unclosed").is_none());
         assert_eq!(float_value(Some(f64::NAN)), "NaN");
         assert_eq!(float_value(None), Value::Null);
     }
@@ -270,9 +334,17 @@ mod tests {
             const check=await c.query("select * from sample");
             await c.query("begin");
             try { await c.query("select 1/0"); } catch {}
-            if ((await c.query("commit;")).command !== "ROLLBACK") throw Error("aborted commit");
+            if ((await c.query("-- note\n/* outer /* nested */ */ commit;")).command !== "ROLLBACK") throw Error("aborted commit");
             await c.query("begin");
             if ((await c.query("COMMIT")).command !== "COMMIT") throw Error("commit");
+            const typed = await c.query("select $1::int8 i, $2::float8 p, $3::real n, $4::float8 m, ($5::int[])[2][1] a",
+                [9223372036854775807n, Infinity, NaN, -Infinity, [[1,2],[3,4]]]);
+            const t = typed.rows[0];
+            if (t.i !== "9223372036854775807" || t.p !== Infinity || !Number.isNaN(t.n) || t.m !== -Infinity || t.a !== 3)
+                throw Error("bound numeric values");
+            let rejectedQuery = false;
+            try { await c.query("select $1::int8",[9223372036854775808n]); } catch { rejectedQuery = true; }
+            if (!rejectedQuery) throw Error("int8 overflow");
             const bound = await c.query("select $1::jsonb j, ($2::text[])[1] a, now() x, 'text'::text x", ["true",["a,b",null]]);
             const {j,a,x} = bound.rows[0];
             if (j !== "true" || a !== "a,b" || x !== "text") throw Error("typed values");
@@ -286,6 +358,10 @@ mod tests {
                 if (code !== "RUSTJX_RESULT_LIMIT") throw Error("limit");
             }
             if ((await c.query("select count(*) n from sample")).rows[0].n !== "1025") throw Error("write");
+            let oversized = false;
+            try { await c.query("select repeat('a',4194304)"); }
+            catch(e) { oversized = e.code === "RUSTJX_RESULT_LIMIT" && e.connectionClosed; }
+            if (!oversized) throw Error("wire limit");
             await c.release();
             let rejected=false;
             try{await c.query("select 1")}catch{rejected=true}
