@@ -14,15 +14,19 @@
     encode(value = "") { return Uint8Array.from(native("encode", String(value).toWellFormed())); }
   }
   class TextDecoder {
+    #fatal;
+    #ignoreBOM;
+    get fatal() { return this.#fatal; }
+    get ignoreBOM() { return this.#ignoreBOM; }
     constructor(label = "utf-8", options = {}) {
       if (!/^utf-?8$/i.test(label)) throw new RangeError("Expected UTF-8");
-      this.fatal = !!options.fatal;
-      this.ignoreBOM = !!options.ignoreBOM;
+      this.#fatal = !!options.fatal;
+      this.#ignoreBOM = !!options.ignoreBOM;
     }
     decode(value, options = {}) {
       if (options.stream) throw new TypeError("Streaming is unavailable");
-      const text = native(this.fatal ? "strictDecode" : "decode", [...bytes(value)]);
-      return this.ignoreBOM ? text : text.replace(/^\uFEFF/, "");
+      const text = native(this.#fatal ? "strictDecode" : "decode", [...bytes(value)]);
+      return this.#ignoreBOM ? text : text.replace(/^\uFEFF/, "");
     }
   }
   function pairs(value) {

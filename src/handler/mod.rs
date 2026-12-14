@@ -46,10 +46,12 @@ mod tests {
         let value = eval(scope,r#"
           const src = {date:new Date(42), bytes:new Uint8Array([9])};
           src.self = src;
-          const copy = structuredClone(src);
+          const copy = structuredClone(src, undefined);
+          if (structuredClone(42) !== 42) throw Error("clone without options");
           if (copy === src || copy.self !== copy || copy.date.getTime() !== 42 ||
               copy.bytes === src.bytes || copy.bytes[0] !== 9) throw Error("clone failed");
           const fatal = new TextDecoder("utf-8",{fatal:true});
+          if (Reflect.set(fatal, "fatal", false) || !fatal.fatal) throw Error("writable fatal");
           if (fatal.decode(new Uint8Array([65])) !== "A") throw Error("valid UTF-8 rejected");
           let rejected = false;
           try { fatal.decode(new Uint8Array([255])); }
