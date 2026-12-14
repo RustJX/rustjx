@@ -84,15 +84,21 @@ impl Connections {
         match op {
             "pg.release" => {
                 // Count this connection against the limit until earlier commands finish.
-                drop(slot.take()?);
+                // A rejected result may already have retired the connection.
+                drop(slot.take());
                 self.clients.lock().await.remove(&id)?;
                 Some(Value::Null)
             }
             "pg.query" => {
                 let conn = slot.as_ref()?;
-                let result = query(conn, data["sql"].as_str()?, data["params"].as_array()?).await;
-                if conn.overflow.swap(false, Ordering::AcqRel) {
-                    return Some(json!({"limit":true, "closed":true}));
+                let mut result =
+                    query(conn, data["sql"].as_str()?, data["params"].as_array()?).await;
+                if conn.overflow.load(Ordering::Acquire) {
+                    result = Some(json!({"limit":true, "closed":true}));
+                }
+                if result.as_ref().is_some_and(|r| r["closed"] == true) {
+                    // Drop the driver before allowing another query on this slot.
+                    drop(slot.take());
                 }
                 result
             }
@@ -262,14 +268,26 @@ impl std::io::Write for Remaining {
     }
 }
 
-// Keep the client slot locked until the rejected query finishes. A later
-// message in the same response can still trip the wire limit and close it.
-// Discard remaining rows without decoding or retaining their values.
+// A later message can still trip the wire limit. Keep the client slot
+// locked for a bounded drain, then retire it if the response is unfinished.
 async fn reject_result(
     mut stream: std::pin::Pin<&mut tokio_postgres::RowStream>,
-    error: Value,
+    mut error: Value,
 ) -> Option<Value> {
-    while let Ok(Some(_)) = stream.try_next().await {}
+    let drain = async {
+        for _ in 0..1024 {
+            match stream.try_next().await {
+                Ok(None) => return true,
+                Ok(Some(_)) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    };
+    let finished = tokio::time::timeout(std::time::Duration::from_millis(250), drain)
+        .await
+        .unwrap_or(false);
+    error["closed"] = json!(!finished);
     Some(error)
 }
 
@@ -492,6 +510,42 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!([["RUSTJX_RESULT_LIMIT", true], true])
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_TEST_DATABASE_URL pointing at disposable PostgreSQL"]
+    async fn slow_remainder_retires_client_without_waiting_for_server() {
+        let handler = Handler::new(
+            r#"const RustJXHandler={default:async()=>{
+                const db=RustJX.postgres();
+                const c=await db.connect();
+                let failure;
+                try {
+                    await c.query(`select case when i <= 1536 then repeat('x',256)
+                        else (select 'end'::text from pg_sleep(5)) end as x
+                        from generate_series(1,1537) as i`);
+                } catch (e) { failure = [e.code, e.connectionClosed]; }
+                await c.release();
+                const fresh = await db.query("select 1 as n");
+                return Response.json([failure, fresh.rows[0].n]);
+            }}"#,
+            json!({}),
+        )
+        .unwrap()
+        .postgres(&std::env::var("RUSTJX_TEST_DATABASE_URL").unwrap())
+        .unwrap();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            handler.run(json!({"url":"https://example.test/"})),
+        )
+        .await
+        .expect("the client must not wait for pg_sleep")
+        .unwrap();
+        let bytes: Vec<u8> = serde_json::from_value(out["body"].clone()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!([["RUSTJX_RESULT_LIMIT", true], 1])
         );
     }
 

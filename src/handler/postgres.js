@@ -32,6 +32,7 @@
           if (result.decodeFailed) {
             const error = new Error("Cannot decode PostgreSQL result. The statement may already have taken effect.");
             error.code = "RUSTJX_RESULT_DECODE";
+            error.connectionClosed = !!result.closed;
             throw error;
           }
           if (result.limit) {
