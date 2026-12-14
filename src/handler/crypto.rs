@@ -128,6 +128,30 @@ mod tests {
     use super::*;
     use crate::handler::Handler;
     #[tokio::test]
+    async fn raw_import_snapshots_the_view_before_algorithm_getters() {
+        let h = Handler::new(
+            r#"const RustJXHandler={default:async()=>{
+            const s=crypto.subtle;
+            const source=new Uint8Array(20).fill(13);
+            const view=new DataView(source.buffer,2,16);
+            const alg={get name(){source.fill(0); return "HMAC"}, hash:"SHA-256"};
+            const actual=await s.importKey("raw",view,alg,false,["sign"]);
+            const expected=await s.importKey("raw",new Uint8Array(16).fill(13),
+                {name:"HMAC",hash:"SHA-256"},false,["verify"]);
+            const msg=new Uint8Array([9]);
+            const mac=await s.sign("HMAC",actual,msg);
+            // AES raw import derives length from the bytes, not a generation option.
+            const aes=await s.importKey("raw",view,{name:"AES-GCM",length:256},false,["encrypt"]);
+            return Response.json([await s.verify("HMAC",expected,mac,msg),aes.algorithm.length]);
+        }}"#,
+            json!({}),
+        )
+        .unwrap();
+        let out = h.run(json!({"url":"https://example.org"})).await.unwrap();
+        assert_eq!(out["body"], json!(b"[true,128]"));
+    }
+
+    #[tokio::test]
     async fn opaque_keys_stay_out_of_serialized_arguments() {
         let h = Handler::new(r#"const RustJXHandler={default:async()=>{
             const s=crypto.subtle, original=JSON.stringify, calls=[];

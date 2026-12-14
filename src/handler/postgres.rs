@@ -44,8 +44,13 @@ impl Drop for Connection {
     }
 }
 
+type ClientSlot = Arc<Mutex<Option<Connection>>>;
+
 #[derive(Default)]
-pub(super) struct Connections(Mutex<HashMap<u64, Connection>>);
+pub(super) struct Connections {
+    clients: Mutex<HashMap<u64, ClientSlot>>,
+    opening: Mutex<()>,
+}
 impl Connections {
     pub(super) async fn execute(
         &self,
@@ -54,10 +59,10 @@ impl Connections {
         id: u64,
         data: Value,
     ) -> Option<Value> {
-        // Serialize commands in this request, including release, to preserve transaction order.
-        let mut clients = self.0.lock().await;
         if op == "pg.connect" {
-            if clients.len() >= 4 {
+            // Serialize admission without holding the registry during network I/O.
+            let _opening = self.opening.lock().await;
+            if self.clients.lock().await.len() >= 4 {
                 return None;
             }
             let conn = wire::connect(config).await?;
@@ -65,17 +70,25 @@ impl Connections {
                 .batch_execute("SET statement_timeout = '10s'; SET TIME ZONE 'UTC'")
                 .await
                 .ok()?;
-            clients.insert(id, conn);
+            self.clients
+                .lock()
+                .await
+                .insert(id, Arc::new(Mutex::new(Some(conn))));
             return Some(json!(id));
         }
         let id = data.get("id")?.as_u64()?;
+        // A transaction on another client may need to release a database lock.
+        let entry = self.clients.lock().await.get(&id)?.clone();
+        let mut slot = entry.lock().await;
         match op {
             "pg.release" => {
-                clients.remove(&id)?;
+                // Count this connection against the limit until earlier commands finish.
+                drop(slot.take()?);
+                self.clients.lock().await.remove(&id)?;
                 Some(Value::Null)
             }
             "pg.query" => {
-                let conn = clients.get(&id)?;
+                let conn = slot.as_ref()?;
                 let result = query(
                     &conn.client,
                     data["sql"].as_str()?,
@@ -155,10 +168,12 @@ fn float_value(value: Option<f64>) -> Value {
     }
 }
 
-fn field(row: &Row, index: usize, ty: &Type) -> Option<Value> {
+type Decoder = fn(&Row, usize) -> Option<Value>;
+
+fn decoder(ty: &Type) -> Option<Decoder> {
     macro_rules! read {
         ($ty:ty) => {
-            json!(row.try_get::<_, Option<$ty>>(index).ok()?)
+            |row, index| Some(json!(row.try_get::<_, Option<$ty>>(index).ok()?))
         };
     }
     Some(match *ty {
@@ -167,24 +182,34 @@ fn field(row: &Row, index: usize, ty: &Type) -> Option<Value> {
         Type::BOOL => read!(bool),
         Type::INT2 => read!(i16),
         Type::INT4 => read!(i32),
-        Type::INT8 => json!(
-            row.try_get::<_, Option<i64>>(index)
-                .ok()?
-                .map(|n| n.to_string())
-        ),
-        Type::FLOAT4 => float_value(row.try_get::<_, Option<f32>>(index).ok()?.map(f64::from)),
-        Type::FLOAT8 => float_value(row.try_get(index).ok()?),
+        Type::INT8 => |row, index| {
+            Some(json!(
+                row.try_get::<_, Option<i64>>(index)
+                    .ok()?
+                    .map(|n| n.to_string())
+            ))
+        },
+        Type::FLOAT4 => |row, index| {
+            Some(float_value(
+                row.try_get::<_, Option<f32>>(index).ok()?.map(f64::from),
+            ))
+        },
+        Type::FLOAT8 => |row, index| Some(float_value(row.try_get(index).ok()?)),
         Type::JSON | Type::JSONB => read!(Value),
-        Type::TIMESTAMP => json!(
-            row.try_get::<_, Option<NaiveDateTime>>(index)
-                .ok()?
-                .map(|t| t.and_utc().to_rfc3339())
-        ),
-        Type::TIMESTAMPTZ => json!(
-            row.try_get::<_, Option<DateTime<Utc>>>(index)
-                .ok()?
-                .map(|t| t.to_rfc3339())
-        ),
+        Type::TIMESTAMP => |row, index| {
+            Some(json!(
+                row.try_get::<_, Option<NaiveDateTime>>(index)
+                    .ok()?
+                    .map(|t| t.and_utc().to_rfc3339())
+            ))
+        },
+        Type::TIMESTAMPTZ => |row, index| {
+            Some(json!(
+                row.try_get::<_, Option<DateTime<Utc>>>(index)
+                    .ok()?
+                    .map(|t| t.to_rfc3339())
+            ))
+        },
         _ => return None,
     })
 }
@@ -261,7 +286,10 @@ async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
     }
     let mut dates = Vec::new();
     let mut floats = Vec::new();
-    for (&name, &(_, ty)) in &columns {
+    // Resolve every retained decoder before query_raw can execute a write.
+    let mut fields = Vec::with_capacity(columns.len());
+    for (name, (index, ty)) in columns {
+        fields.push((name, index, decoder(ty)?));
         match *ty {
             Type::TIMESTAMP | Type::TIMESTAMPTZ => dates.push(name),
             Type::FLOAT4 | Type::FLOAT8 => floats.push(name),
@@ -294,8 +322,8 @@ async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
             return Some(json!({"limit":true}));
         }
         let mut obj = serde_json::Map::new();
-        for (&name, &(i, ty)) in &columns {
-            obj.insert(name.to_owned(), field(&row, i, ty)?);
+        for &(name, i, decode) in &fields {
+            obj.insert(name.to_owned(), decode(&row, i)?);
         }
         if (!rows.is_empty() && std::io::Write::write_all(&mut budget, b",").is_err())
             || serde_json::to_writer(&mut budget, &obj).is_err()
@@ -349,6 +377,41 @@ mod tests {
         assert!(local_config("host=127.0.0.1 hostaddr=203.0.113.1").is_none());
         assert!(local_config("host=127.0.0.1,example.com").is_none());
     }
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_TEST_DATABASE_URL pointing at disposable PostgreSQL"]
+    async fn preflight_writes_and_allow_cross_client_progress() {
+        let handler=Handler::new(r#"const RustJXHandler={default:async()=>{
+            const db=RustJX.postgres();
+            const a=await db.connect(), b=await db.connect();
+            await a.query("create temporary table writes(id uuid default gen_random_uuid())");
+            let rejected=false;
+            try { await a.query("insert into writes default values returning id"); }
+            catch { rejected=true; }
+            const n=(await a.query("select count(*) n from writes")).rows[0].n;
+            const last=(await a.query("select gen_random_uuid() x, 42 x")).rows[0].x;
+            // b must be able to wait on a lock while a commits on the same request.
+            await b.query("set statement_timeout='1500ms'");
+            await a.query("begin");
+            await a.query("select 1 from pg_advisory_xact_lock(260214)");
+            const waiter=b.query("select 1 from pg_advisory_xact_lock(260214)").then(()=>true,()=>false);
+            await new Promise(resolve=>setTimeout(resolve,50));
+            await a.query("commit");
+            const completed=await waiter;
+            await a.release();
+            await b.release();
+            return Response.json({rejected,n,last,completed});
+        }}"#,json!({})).unwrap().postgres(&std::env::var("RUSTJX_TEST_DATABASE_URL").unwrap()).unwrap();
+        let out = handler
+            .run(json!({"url":"https://example.test/"}))
+            .await
+            .unwrap();
+        let bytes: Vec<u8> = serde_json::from_value(out["body"].clone()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({"rejected":true,"n":"0","last":42,"completed":true})
+        );
+    }
+
     #[tokio::test]
     #[ignore = "requires RUSTJX_TEST_DATABASE_URL pointing at disposable PostgreSQL"]
     async fn transactions_and_bound_values() {
