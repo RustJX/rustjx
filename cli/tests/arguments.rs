@@ -92,6 +92,29 @@ fn runtime_selection_is_per_entry() {
                 .contains("Node built-in")
         );
     }
+    let package = dir.path().join("node_modules/process");
+    std::fs::create_dir_all(&package).unwrap();
+    for (specifier, file) in [("process", "index.js"), ("process/browser", "browser.js")] {
+        std::fs::write(package.join(file), "export default 'bundled-polyfill'").unwrap();
+        let source = format!("import p from '{specifier}'; export const GET = () => p;");
+        for mode in ["--runtime=auto", "--runtime=native"] {
+            assert!(!bundle(&source, mode).unwrap());
+            let js = std::fs::read_to_string(dir.path().join("server.js")).unwrap();
+            assert!(js.contains("bundled-polyfill"));
+        }
+    }
+    for name in [
+        "process/missing",
+        "process.js",
+        "fs/promises.js",
+        "path/path.js",
+    ] {
+        assert!(
+            bundle(&format!("import '{name}'"), "--runtime=auto").is_err(),
+            "{name}"
+        );
+    }
+    assert!(bundle("import 'node:process'", "--runtime=auto").unwrap());
     let explicit = "export const runtime='nodejs'; export default () => new Response('ok');";
     assert!(bundle(explicit, "--runtime=auto").unwrap());
     assert!(bundle(explicit, "--runtime=native").is_err());

@@ -60,8 +60,8 @@ fn declared(source: &Path) -> Result<Runtime> {
     Ok(Runtime::Auto)
 }
 
-// esbuild leaves these imports external during the neutral build. Inspect its
-// final output graph so erased types and tree-shaken modules don't opt into Node.
+// Resolve installed packages first. Only unresolved bare built-ins should
+// fall back to a node: import in the neutral bundle.
 // Node 22.22.3 module.builtinModules. Prefix-only modules use node:*.
 const BUILTINS: &str = "
 _http_agent _http_client _http_common _http_incoming _http_outgoing _http_server
@@ -90,19 +90,47 @@ struct Import {
     external: bool,
 }
 
+fn builtin_fallback(dir: &Path) -> Result<std::ffi::OsString> {
+    // esbuild searches NODE_PATH after the importing file's node_modules.
+    // --external:process would also intercept packages like process/browser.
+    // Export only exact names. A loose process.js file would also make a
+    // missing package literally named "process.js" opt into Node.
+    let mut packages = HashMap::new();
+    for name in BUILTINS.split_whitespace() {
+        let (root, subpath) = name.split_once('/').unwrap_or((name, ""));
+        let key = if subpath.is_empty() {
+            ".".to_owned()
+        } else {
+            format!("./{subpath}")
+        };
+        let package = dir.join(root);
+        fs::create_dir_all(&package)?;
+        let file = format!("./{}.js", name.replace('/', "-"));
+        fs::write(
+            package.join(&file),
+            format!("module.exports = require('node:{name}');"),
+        )?;
+        packages
+            .entry(root)
+            .or_insert_with(HashMap::new)
+            .insert(key, file);
+    }
+    for (root, exports) in packages {
+        let manifest = serde_json::json!({"exports": exports});
+        fs::write(dir.join(root).join("package.json"), manifest.to_string())?;
+    }
+    let existing = std::env::var_os("NODE_PATH");
+    let paths = existing.iter().flat_map(std::env::split_paths);
+    Ok(std::env::join_paths(paths.chain([dir.to_owned()]))?)
+}
+
 fn needs_node(meta: &Path) -> Result<bool> {
     let metadata: Metadata = serde_json::from_slice(&fs::read(meta)?)?;
     Ok(metadata
         .outputs
         .values()
         .flat_map(|out| &out.imports)
-        .any(|i| {
-            i.external
-                && (i.path.starts_with("node:")
-                    || BUILTINS
-                        .split_whitespace()
-                        .any(|name| i.path.split('/').next() == Some(name)))
-        }))
+        .any(|i| i.external && i.path.starts_with("node:")))
 }
 
 pub(super) fn build(input: &str, output: &str, mode: &str) -> Result<()> {
@@ -147,11 +175,7 @@ pub(super) fn build(input: &str, output: &str, mode: &str) -> Result<()> {
                 "--global-name=RustJXHandler",
                 "--external:node:*",
             ])
-            .args(
-                BUILTINS
-                    .split_whitespace()
-                    .map(|name| format!("--external:{name}")),
-            )
+            .env("NODE_PATH", builtin_fallback(&dir.path().join("builtins"))?)
             .arg(format!("--metafile={}", meta.display())))?;
         needs_node(&meta)?
     };

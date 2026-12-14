@@ -115,6 +115,7 @@ impl NodeEndpoint {
     pub(super) async fn run(&self, source: &str, env: &Value, input: Value) -> Result<Value> {
         // One in-flight call per worker. Removing it from the slot ensures
         // cancellation or a partial exchange can never poison the next reply.
+        let mut stage = "worker communication";
         timeout(self.deadline, async {
             let mut slot = self.slot.lock().await;
             let mut message = json!({"input":input,"env":env});
@@ -131,10 +132,24 @@ impl NodeEndpoint {
                 Some(w) => w,
                 None => {
                     message["source"] = Value::String(source.to_owned());
-                    Worker::start(&self.executable)?
+                    stage = "worker startup";
+                    let worker = Worker::start(&self.executable)?;
+                    stage = "worker communication";
+                    worker
                 }
             };
             let result = worker.exchange(&message).await?;
+            if let Some(error) = result.get("workerError") {
+                // Only print fixed labels, even if a worker sends arbitrary data.
+                stage = match error.as_str() {
+                    Some("initialization") => "bundle initialization",
+                    Some("request") => "request construction",
+                    Some("handler") => "handler execution",
+                    Some("response") => "response encoding",
+                    _ => "worker communication",
+                };
+                return Err(io::ErrorKind::InvalidData.into());
+            }
             let weak = Arc::downgrade(&self.slot);
             let idle = self.idle;
             worker.reaper = Some(tokio::spawn(async move {
@@ -157,8 +172,14 @@ impl NodeEndpoint {
             Ok::<_, io::Error>(result)
         })
         .await
-        .map_err(|_| "handler deadline")?
-        .map_err(|_| "node handler failed")
+        .map_err(|_| {
+            eprintln!("rustjx: Node worker deadline exceeded");
+            "handler deadline"
+        })?
+        .map_err(|_| {
+            eprintln!("rustjx: Node endpoint failed during {stage}");
+            "node handler failed"
+        })
     }
 }
 
@@ -259,6 +280,57 @@ mod tests {
             json!({}),executable()).unwrap();
         let out = h.run(json!({"url":"https://example.test/"})).await.unwrap();
         assert_eq!(out["body"], json!(b"[true,null]"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_NODE_BIN"]
+    async fn node_copies_reused_stream_chunks() {
+        let h = Handler::auto(
+            r#"// rustjx:runtime=nodejs
+            exports.GET = () => {
+                const buf = new Uint8Array(1);
+                let i = 0;
+                return new Response(new ReadableStream({
+                    pull(controller) {
+                        if (i === 2) return controller.close();
+                        buf[0] = ++i;
+                        controller.enqueue(buf);
+                    }
+                }, {highWaterMark:0}));
+            };
+        "#,
+            json!({}),
+            executable(),
+        )
+        .unwrap();
+        let out = h.run(json!({"url":"https://example.test/"})).await.unwrap();
+        assert_eq!(out["body"], json!([1, 2]));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_NODE_BIN"]
+    async fn node_failures_only_return_a_stage_to_the_host() {
+        for (code, stage) in [
+            ("throw Error('private')", "initialization"),
+            ("exports.GET=()=>{throw Error('private')}", "handler"),
+            ("exports.GET=()=>null", "response"),
+        ] {
+            let input = json!({"url":"https://example.test/"});
+            let mut worker = Worker::start(&executable()).unwrap();
+            let reply = worker
+                .exchange(&json!({"source":code, "env":{}, "input":input}))
+                .await
+                .unwrap();
+            assert_eq!(reply, json!({"workerError":stage}));
+            let h = Handler::auto(
+                format!("{}{code}", super::super::NODE_MARKER),
+                json!({}),
+                executable(),
+            )
+            .unwrap();
+            assert_eq!(h.run(input).await.unwrap_err(), "node handler failed");
+            assert!(h.node.unwrap().slot.lock().await.is_none());
+        }
     }
 
     #[tokio::test]

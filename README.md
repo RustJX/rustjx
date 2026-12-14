@@ -191,7 +191,9 @@ Build each endpoint separately. The default `auto` mode selects native V8
 unless the bundled output imports a Node built-in, or the entry explicitly
 requests Node. The CLI uses the TypeScript syntax tree and esbuild metadata.
 It never starts Node to analyze code. Type-only imports and comments do
-not opt in. Each file can export a default function or named HTTP methods
+not opt in. The native build resolves installed packages such as `process`
+and `process/browser` first. Use `node:process` to explicitly request the
+built-in module. Each file can export a default function or named HTTP methods
 such as `GET` and `POST`. A named method takes precedence over the default.
 
 ```sh
@@ -247,7 +249,9 @@ let app = app
   process environment except for Windows startup paths (`SystemRoot`, `TEMP`,
   `TMP`) on Windows. Read explicitly passed configuration from the second
   handler argument. Standard output is reserved for framed IPC. Application
-  logs are discarded. Frames are capped at 32 MiB in and 5 MiB out.
+  logs are discarded. The host writes a fixed failure category to stderr
+  without exception text, request data or configuration. Frames are capped
+  at 32 MiB in and 5 MiB out.
 - Each request has a 15-second execution budget including worker queueing.
   A crashed or interrupted worker is discarded. The next request can
   start a new one. The native fetch allowlist and native PostgreSQL grant
