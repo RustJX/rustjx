@@ -78,6 +78,20 @@ fn runtime_selection_is_per_entry() {
             .unwrap_err()
             .contains("Node built-in")
     );
+    for builtin in [
+        "inspector",
+        "inspector/promises",
+        "_stream_readable",
+        "fs/promises",
+    ] {
+        let source = format!("import * as api from '{builtin}'; export const GET = () => api;");
+        assert!(bundle(&source, "--runtime=auto").unwrap(), "{builtin}");
+        assert!(
+            bundle(&source, "--runtime=native")
+                .unwrap_err()
+                .contains("Node built-in")
+        );
+    }
     let explicit = "export const runtime='nodejs'; export default () => new Response('ok');";
     assert!(bundle(explicit, "--runtime=auto").unwrap());
     assert!(bundle(explicit, "--runtime=native").is_err());

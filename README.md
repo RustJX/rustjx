@@ -244,7 +244,8 @@ let app = app
 - Local code is compiled to CommonJS. External packages must be installed
   in the application working directory and loadable via require. Top-level
   await in bundled sources is unsupported. The worker starts with a cleared
-  process environment. Read explicitly passed configuration from the second
+  process environment except for Windows startup paths (`SystemRoot`, `TEMP`,
+  `TMP`) on Windows. Read explicitly passed configuration from the second
   handler argument. Standard output is reserved for framed IPC. Application
   logs are discarded. Frames are capped at 32 MiB in and 5 MiB out.
 - Each request has a 15-second execution budget including worker queueing.

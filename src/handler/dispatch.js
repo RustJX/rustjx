@@ -3,7 +3,7 @@ function dispatchRequest(endpoint, request, env) {
   const own = name => Object.hasOwn(endpoint, name) ? endpoint[name] : undefined;
   const method = own(request.method);
   const fn = typeof method === "function" ? method : own("default");
-  if (typeof fn === "function") return fn.call(endpoint, request, Object.freeze(env));
+  if (typeof fn === "function") return Reflect.apply(fn, endpoint, [request, Object.freeze(env)]);
 
   // Advertise only callable exports reachable through this runtime's Request.
   const allowed = Object.getOwnPropertyNames(endpoint).filter(name => {

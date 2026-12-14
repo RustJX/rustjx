@@ -34,13 +34,21 @@ struct Worker {
 
 impl Worker {
     fn start(executable: &Path) -> io::Result<Self> {
-        let child = Command::new(executable)
+        let mut command = Command::new(executable);
+        command.env_clear();
+        // Keep only OS paths required for Windows process initialization.
+        #[cfg(windows)]
+        for key in ["SystemRoot", "TEMP", "TMP"] {
+            if let Some(value) = std::env::var_os(key) {
+                command.env(key, value);
+            }
+        }
+        let child = command
             .args([
                 "--input-type=commonjs",
                 "--eval",
                 concat!(include_str!("dispatch.js"), include_str!("node_worker.cjs")),
             ])
-            .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -220,8 +228,8 @@ mod tests {
 
     const EXPORTS: &str = r#"({
         message:"fallback",
-        default(){return new Response(this.message)},
-        POST(r){return new Response(r.method)},
+        default:Object.assign(function(){return new Response(this.message)}, {call:null}),
+        POST:Object.assign(function(r){return new Response(r.method)}, {call:42}),
         Custom(){return new Response("exact")}
     })"#;
 
@@ -240,6 +248,17 @@ mod tests {
             .unwrap();
         assert_eq!(out["status"], 405);
         assert_eq!(out["headers"], json!([["allow", "GET, Custom"]]));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_NODE_BIN"]
+    #[cfg(windows)]
+    async fn windows_worker_keeps_only_startup_paths() {
+        let h = Handler::auto(
+            format!("{}exports.GET=()=>Response.json([!!process.env.SystemRoot,process.env.PATH??null])",super::super::NODE_MARKER),
+            json!({}),executable()).unwrap();
+        let out = h.run(json!({"url":"https://example.test/"})).await.unwrap();
+        assert_eq!(out["body"], json!(b"[true,null]"));
     }
 
     #[tokio::test]
