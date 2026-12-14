@@ -115,7 +115,10 @@
       this.#map.get(k).push(v);
     }
     set(k,v) { this.#map.set(name(k), [headerValue(v)]); }
-    get(k) { return this.#map.get(name(k))?.join(", ") ?? null; }
+    get(k) {
+      k = name(k);
+      return this.#map.get(k)?.join(k === "cookie" ? "; " : ", ") ?? null;
+    }
     getSetCookie() { return [...(this.#map.get("set-cookie") ?? [])]; }
     delete(k) { this.#map.delete(name(k)); }
     has(k) { return this.#map.has(name(k)); }
@@ -182,7 +185,7 @@
   }
   Object.assign(globalThis, {AbortController, AbortSignal, ReadableStream, Blob, File, FormData});
   class Body {
-    constructor(body,headers) {
+    constructor(body,headers,limit = Infinity) {
       this.headers = new Headers(headers);
       this.bodyUsed = false;
       this.body = null;
@@ -192,9 +195,21 @@
         if (body.type && !this.headers.has("content-type")) this.headers.set("content-type", body.type);
         body = body._bytes;
       }
-      if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) this.body = bytes(body).slice();
-      else {
-        this.body = new TextEncoder().encode(body);
+      if (ArrayBuffer.isView(body) || body instanceof ArrayBuffer) {
+        const view = bytes(body);
+        if (view.length > limit) throw new RangeError("Body limit");
+        this.body = view.slice();
+      } else {
+        const text = String(body);
+        if (limit !== Infinity) {
+          let length = 0;
+          for (const ch of text) {
+            const n = ch.codePointAt(0);
+            length += n < 128 ? 1 : n < 2048 ? 2 : n < 65536 ? 3 : 4;
+            if (length > limit) throw new RangeError("Body limit");
+          }
+        }
+        this.body = new TextEncoder().encode(text);
         if (!this.headers.has("content-type")) this.headers.set("content-type",
           body instanceof URLSearchParams ? "application/x-www-form-urlencoded;charset=UTF-8" : "text/plain;charset=UTF-8");
       }
@@ -216,9 +231,14 @@
     }
   }
   class Request extends Body {
-    constructor(input, init = {}) {
+    constructor(input, init = {}, limit = Infinity) {
       const src = input instanceof Request ? input : undefined;
-      super(init.body ?? src?._copy(),init.headers ?? src?.headers);
+      let body = init.body;
+      if (body == null && src) {
+        if (src.bodyUsed) throw new TypeError("Body already used");
+        body = src.body;
+      }
+      super(body,init.headers ?? src?.headers,limit);
       const url = new URL(src?.url ?? input);
       if (url.username || url.password) throw new TypeError("Credentials in URL");
       this.url = url.href;
