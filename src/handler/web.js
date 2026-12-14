@@ -166,6 +166,14 @@
       this.name = String(name);
     }
   }
+  class DOMException extends Error {
+    constructor(message = "", name = "Error") {
+      super(message);
+      this.name = String(name);
+    }
+    get code() { return this.name === "AbortError" ? 20 : 0; }
+    get [Symbol.toStringTag]() { return "DOMException"; }
+  }
   class AbortSignal {
     #listeners = new Set();
     aborted = false;
@@ -186,9 +194,9 @@
   }
   class AbortController {
     signal = new AbortSignal();
-    abort(reason = new Error("Aborted")) { this.signal._abort(reason); }
+    abort(reason = new DOMException("This operation was aborted", "AbortError")) { this.signal._abort(reason); }
   }
-  Object.assign(globalThis, {AbortController, AbortSignal, ReadableStream, Blob, File, FormData});
+  Object.assign(globalThis, {DOMException, AbortController, AbortSignal, ReadableStream, Blob, File, FormData});
   class Body {
     constructor(body,headers,limit = Infinity) {
       this.headers = new Headers(headers);
@@ -250,8 +258,9 @@
       if (["CONNECT","TRACE","TRACK"].includes(upper)) throw new TypeError("Forbidden HTTP method");
       this.method = ["DELETE","GET","HEAD","OPTIONS","POST","PUT"].includes(upper) ? upper : method;
       if (this.body && ["GET","HEAD"].includes(this.method)) throw new TypeError("Unexpected body");
-      const signal = init.signal;
-      this.signal = signal === undefined ? src?.signal : signal ?? new AbortSignal();
+      const {signal = src?.signal} = init;
+      if (signal != null && !(signal instanceof AbortSignal)) throw new TypeError("Invalid signal");
+      this.signal = signal ?? new AbortSignal();
       // Transfer only after all constructor checks and option reads succeed.
       if (replacement == null && src?.body != null) src.bodyUsed = true;
     }
