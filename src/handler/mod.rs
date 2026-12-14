@@ -49,8 +49,10 @@ mod tests {
           const copy = structuredClone(src);
           if (copy === src || copy.self !== copy || copy.date.getTime() !== 42 ||
               copy.bytes === src.bytes || copy.bytes[0] !== 9) throw Error("clone failed");
+          const fatal = new TextDecoder("utf-8",{fatal:true});
+          if (fatal.decode(new Uint8Array([65])) !== "A") throw Error("valid UTF-8 rejected");
           let rejected = false;
-          try { new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array([255])); }
+          try { fatal.decode(new Uint8Array([255])); }
           catch { rejected = true; }
           if (!rejected) throw Error("invalid UTF-8 accepted");
           const u = new URL("../c?x=1", "https://example.com/a/b");
