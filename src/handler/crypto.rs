@@ -98,8 +98,15 @@ mod tests {
             Object.setPrototypeOf(random, null);
             if (crypto.getRandomValues(random) !== random) throw Error("integer view");
             const fake = Object.setPrototypeOf(new Float64Array(1),Uint8Array.prototype);
+            const raw = Object.setPrototypeOf(enc("abc").buffer,null);
+            if (hex(await s.digest("SHA-256",raw)) !== hex(await s.digest("SHA-256",abc))) throw Error("raw buffer");
+            const impostor = Object.assign(Object.create(ArrayBuffer.prototype), {length:1,0:42});
+            let reads=0;
+            const changing = {get name(){return ++reads === 1 ? "HMAC" : "AES-GCM"}};
+            if (hex(await s.sign(changing,key,msg)) !== hex(mac) || reads !== 1) throw Error("algorithm");
             let errors=0;
             for(const bad of [
+                ()=>s.digest("SHA-256",impostor),
                 ()=>s.decrypt(algorithm,aes,encrypted),
                 ()=>s.encrypt({...algorithm,tagLength:null},aes,msg),
                 ()=>crypto.getRandomValues(fake),
@@ -126,7 +133,7 @@ mod tests {
                 false,
                 "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
                 "00000000000000000000000000000000",
-                8,
+                9,
                 true
             ])
         );
