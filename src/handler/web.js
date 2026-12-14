@@ -47,8 +47,17 @@
     append(k,v) { this.#pairs.push([String(k), String(v)]); this.#change?.(); }
     get(k) { return this.#pairs.find(([n]) => n === String(k))?.[1] ?? null; }
     getAll(k) { return this.#pairs.filter(([n]) => n === String(k)).map(p => p[1]); }
-    has(k) { return this.get(k) !== null; }
-    delete(k) { this.#pairs = this.#pairs.filter(([n]) => n !== String(k)); this.#change?.(); }
+    has(k,v) {
+      k = String(k);
+      if (v !== undefined) v = String(v);
+      return this.#pairs.some(([key,value]) => key === k && (v === undefined || value === v));
+    }
+    delete(k,v) {
+      k = String(k);
+      if (v !== undefined) v = String(v);
+      this.#pairs = this.#pairs.filter(([key,value]) => key !== k || (v !== undefined && value !== v));
+      this.#change?.();
+    }
     set(k,v) {
       const i = this.#pairs.findIndex(([n]) => n === String(k));
       this.#pairs = this.#pairs.filter(([n]) => n !== String(k));
@@ -84,10 +93,11 @@
       set: k === "origin" ? undefined : function(value) { this._set(k === "href" ? [String(value)] : [this.href,null,k,String(value)]); }
     });
   }
+  const token = /^[!#$%&'*+.^_|~\x60A-Za-z0-9-]+$/;
   function name(key) {
-    const n = String(key).toLowerCase();
-    if (!/^[!#$%&'*+.^_|~\x60a-z0-9-]+$/.test(n)) throw new TypeError("Invalid header name");
-    return n;
+    const n = String(key);
+    if (!token.test(n)) throw new TypeError("Invalid header name");
+    return n.toLowerCase();
   }
   function headerValue(value) {
     const v = String(value);
@@ -145,7 +155,7 @@
       const type = this.headers.get("content-type")?.split(";",1)[0].trim().toLowerCase();
       if (type !== "application/x-www-form-urlencoded")
         throw new TypeError("Only URL encoded forms are supported");
-      return new URLSearchParams(native("params", await this.text()));
+      return new URLSearchParams(native("form", [...await this.bytes()]));
     }
   }
   class Request extends Body {
@@ -156,7 +166,9 @@
       if (url.username || url.password) throw new TypeError("Credentials in URL");
       this.url = url.href;
       const method = String(init.method ?? src?.method ?? "GET");
+      if (!token.test(method)) throw new TypeError("Invalid HTTP method");
       const upper = method.toUpperCase();
+      if (["CONNECT","TRACE","TRACK"].includes(upper)) throw new TypeError("Forbidden HTTP method");
       this.method = ["DELETE","GET","HEAD","OPTIONS","POST","PUT"].includes(upper) ? upper : method;
       if (this.body && ["GET","HEAD"].includes(this.method)) throw new TypeError("Unexpected body");
       this.signal = init.signal ?? src?.signal;
