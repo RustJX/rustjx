@@ -281,15 +281,15 @@ impl Handler {
                 .ok_or("handler interrupted")?
                 .to_rust_string_lossy(tc);
             let batch: Batch = serde_json::from_str(&state).map_err(|_| "invalid job batch")?;
+            budget = budget
+                .checked_sub(batch.jobs.len())
+                .ok_or("operation limit")?;
             if let Some(mut done) = batch.done {
                 return done
                     .get_mut("value")
                     .map(Value::take)
                     .ok_or("handler failed");
             }
-            budget = budget
-                .checked_sub(batch.jobs.len())
-                .ok_or("operation limit")?;
             for job in batch.jobs {
                 let id = job.id;
                 let (task, handle) = abortable(self.dispatch(
@@ -324,6 +324,57 @@ impl Handler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn elapsed_timers_can_cancel_each_other() {
+        let h = Handler::new(
+            r#"const RustJXHandler={default:async()=>{
+            let fired = 0;
+            for (let i=0; i<24; i++) {
+                await new Promise(resolve=>{
+                    const a = setTimeout(()=>{ fired++; clearTimeout(b); resolve(); },0);
+                    const b = setTimeout(()=>{ fired++; clearTimeout(a); resolve(); },0);
+                });
+            }
+            await new Promise(resolve=>setTimeout(resolve,1));
+            return Response.json(fired);
+        }}"#,
+            json!({}),
+        )
+        .unwrap();
+        let res = h.run(json!({"url":"https://example.test"})).await.unwrap();
+        assert_eq!(res["body"], json!(b"24"));
+    }
+
+    #[tokio::test]
+    async fn timers_iterables_and_final_operation_budget() {
+        let h = Handler::new(
+            r#"const RustJXHandler={default:async()=>{
+            for (const delay of [Infinity, NaN, 2**65]) {
+                await new Promise(resolve=>setTimeout(resolve,delay));
+            }
+            const blob = new Blob(new Set(["x",new Uint8Array([121])]));
+            return new Response(await blob.text());
+        }}"#,
+            json!({}),
+        )
+        .unwrap();
+        let input = json!({"url":"https://example.test"});
+        let out = tokio::time::timeout(Duration::from_secs(2), h.run(input.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out["body"], json!(b"xy"));
+        let h = Handler::new(
+            r#"const RustJXHandler={default:(_,env)=>{
+            for(let i=0;i<env.count;i++) setTimeout(()=>{},1);
+            return new Response();
+        }}"#,
+            json!({"count":257}),
+        )
+        .unwrap();
+        assert_eq!(h.run(input).await, Err("operation limit"));
+    }
+
     #[tokio::test]
     async fn async_context_and_isolates() {
         let handler=Handler::new(r#"let count=0; const RustJXHandler={default:async (req,env)=>{
