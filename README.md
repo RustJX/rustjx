@@ -112,6 +112,9 @@ Commands run in order per client. Each request allows up to four clients,
 include text, booleans, integers (bigint as string), floats, JSON and timestamps.
 Unsupported result column types are rejected before execution. If multiple
 columns have the same name, only the last one is returned and checked.
+Infinite timestamps return JavaScript `Infinity` or `-Infinity`. If a value cannot be
+decoded, the query rejects with `RUSTJX_RESULT_DECODE`. Check the outcome before
+retrying a write, since the server may already have applied it.
 The command field assumes a simple leading SQL verb. A failed transaction
 reports ROLLBACK on COMMIT. Result limits reject with `RUSTJX_RESULT_LIMIT`.
 The statement may already have taken effect. Roll back an explicit transaction
