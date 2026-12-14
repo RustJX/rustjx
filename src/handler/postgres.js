@@ -7,11 +7,20 @@
         async query(sql, params = []) {
           if (released) throw new Error("Client already released");
           const result = await __dispatch("pg.query", {id,sql,params});
+          if (result.limit) {
+            const error = new Error("PostgreSQL result limit exceeded. The statement may already have taken effect.");
+            error.code = "RUSTJX_RESULT_LIMIT";
+            throw error;
+          }
           for (const row of result.rows) {
+            for (const name of result.floats) {
+              if (typeof row[name] === "string") row[name] = Number(row[name]);
+            }
             for (const name of result.dates) {
               if (row[name] != null) row[name] = new Date(row[name]);
             }
           }
+          delete result.floats;
           return result;
         },
         release() {

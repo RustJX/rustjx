@@ -1,4 +1,7 @@
-use super::{Handler, runtime::BODY_LIMIT};
+use super::{
+    Handler,
+    runtime::{BODY_LIMIT, header_bytes, header_string},
+};
 use axum::{
     body::{Body, to_bytes},
     extract::Request,
@@ -8,6 +11,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashSet;
 use url::Url;
 
 #[derive(Deserialize)]
@@ -17,7 +21,18 @@ struct Output {
     body: Vec<u8>,
 }
 
-fn transport_header(name: &str) -> bool {
+fn connection_fields<'a>(values: impl Iterator<Item = &'a str>) -> HashSet<String> {
+    values
+        .flat_map(|value| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn transport_header(name: &str, nominated: &HashSet<String>) -> bool {
+    if nominated.contains(name) {
+        return true;
+    }
     matches!(
         name,
         "connection"
@@ -61,10 +76,21 @@ impl Handler {
         if !path.starts_with('/') || path.starts_with("//") || path.contains('\\') {
             return Err(bad);
         }
+        let nominated = connection_fields(
+            parts
+                .headers
+                .get_all("connection")
+                .iter()
+                .map(|value| value.to_str())
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| bad)?
+                .into_iter(),
+        );
         let mut headers = Vec::new();
+        let mut cookies = Vec::new();
         for (name, value) in &parts.headers {
             let key = name.as_str();
-            if transport_header(key)
+            if transport_header(key, &nominated)
                 || key.starts_with("x-forwarded-")
                 || matches!(
                     key,
@@ -73,9 +99,17 @@ impl Handler {
             {
                 continue;
             }
-            headers.push((key, value.to_str().map_err(|_| bad)?));
+            let value = header_string(value.as_bytes());
+            if key == "cookie" {
+                cookies.push(value);
+            } else {
+                headers.push((key, value));
+            }
         }
-        headers.push(("host", origin.split_once("://").ok_or(error)?.1));
+        if !cookies.is_empty() {
+            headers.push(("cookie", cookies.join("; ")));
+        }
+        headers.push(("host", origin.split_once("://").ok_or(error)?.1.to_owned()));
         let body = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             to_bytes(body, BODY_LIMIT),
@@ -98,12 +132,19 @@ impl Handler {
         }
         let mut response = Response::new(Body::from(out.body));
         *response.status_mut() = StatusCode::from_u16(out.status).map_err(|_| error)?;
+        let nominated = connection_fields(
+            out.headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("connection"))
+                .map(|(_, v)| v.as_str()),
+        );
         for (name, value) in out.headers {
             let key = HeaderName::try_from(name).map_err(|_| error)?;
-            if !transport_header(key.as_str()) {
-                response
-                    .headers_mut()
-                    .append(key, HeaderValue::try_from(value).map_err(|_| error)?);
+            if !transport_header(key.as_str(), &nominated) {
+                response.headers_mut().append(
+                    key,
+                    HeaderValue::try_from(header_bytes(&value).ok_or(error)?).map_err(|_| error)?,
+                );
             }
         }
         Ok(response)
@@ -129,6 +170,37 @@ mod tests {
         .api("/api/auth/{*path}", handler.routes(origin).unwrap())
         .into_router(Url::parse(origin).unwrap())
     }
+    #[tokio::test]
+    async fn forwards_end_to_end_bytes_and_joins_request_cookies() {
+        let handler = Handler::new(r#"const RustJXHandler={default:r=>{
+            const h = r.headers;
+            return Response.json([r.method,h.get("cookie"),h.get("x-one"),h.get("x-two")],
+                {headers:[["x-opaque",h.get("x-opaque")],["x-local","skip"],
+                          ["connection","keep-alive, X-LoCal"],["set-cookie","a=1"],["set-cookie","b=2"]]});
+        }}"#, json!({})).unwrap();
+        let req = Request::builder()
+            .method("Example")
+            .uri("/api/auth/check")
+            .header("cookie", "a=1")
+            .header("cookie", "b=2")
+            .header("connection", "x-one")
+            .header("connection", "close, X-TWO")
+            .header("x-one", "skip")
+            .header("x-two", "skip")
+            .header("x-opaque", &b"\xa0\xe9\xff"[..])
+            .body(Body::empty())
+            .unwrap();
+        let res = router(handler).oneshot(req).await.unwrap();
+        assert_eq!(res.status(), 200);
+        assert_eq!(res.headers()["x-opaque"].as_bytes(), b"\xa0\xe9\xff");
+        assert!(!res.headers().contains_key("x-local"));
+        assert_eq!(res.headers().get_all("set-cookie").iter().count(), 2);
+        assert_eq!(
+            to_bytes(res.into_body(), 1024).await.unwrap(),
+            r#"["Example","a=1; b=2",null,null]"#
+        );
+    }
+
     #[tokio::test]
     async fn http_adapter() {
         let handler=Handler::new(r#"const RustJXHandler={default:async r=>{

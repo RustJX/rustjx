@@ -9,7 +9,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::{
     Client, Config, NoTls, Row,
     config::Host,
-    types::{Format, IsNull, ToSql, Type, to_sql_checked},
+    types::{Format, IsNull, Kind, ToSql, Type, to_sql_checked},
 };
 
 pub(super) fn local_config(dsn: &str) -> Option<Config> {
@@ -83,18 +83,40 @@ impl Connections {
 
 // Use PostgreSQL's bound text parameters, including ISO timestamps from JS Date.
 // Values never become SQL source. The prepared statement determines their types.
+fn param_text(value: &Value, ty: &Type) -> String {
+    if matches!(*ty, Type::JSON | Type::JSONB) {
+        return value.to_string();
+    }
+    if let (Value::Array(items), Kind::Array(element)) = (value, ty.kind()) {
+        let fields = items
+            .iter()
+            .map(|item| {
+                if item.is_null() {
+                    return "NULL".to_owned();
+                }
+                let text = param_text(item, element);
+                format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+            })
+            .collect::<Vec<_>>();
+        return format!("{{{}}}", fields.join(","));
+    }
+    match value {
+        Value::String(s) => s.clone(),
+        v => v.to_string(),
+    }
+}
+
 #[derive(Debug)]
 struct Param<'a>(&'a Value);
 impl ToSql for Param<'_> {
     fn to_sql(
         &self,
-        _: &Type,
+        ty: &Type,
         out: &mut BytesMut,
     ) -> Result<IsNull, Box<dyn std::error::Error + Send + Sync>> {
         match self.0 {
             Value::Null => return Ok(IsNull::Yes),
-            Value::String(s) => out.extend_from_slice(s.as_bytes()),
-            v => out.extend_from_slice(v.to_string().as_bytes()),
+            v => out.extend_from_slice(param_text(v, ty).as_bytes()),
         }
         Ok(IsNull::No)
     }
@@ -105,6 +127,15 @@ impl ToSql for Param<'_> {
         Format::Text
     }
     to_sql_checked!();
+}
+
+fn float_value(value: Option<f64>) -> Value {
+    match value {
+        Some(n) if n.is_nan() => json!("NaN"),
+        Some(f64::INFINITY) => json!("Infinity"),
+        Some(f64::NEG_INFINITY) => json!("-Infinity"),
+        n => json!(n),
+    }
 }
 
 fn field(row: &Row, index: usize, ty: &Type) -> Option<Value> {
@@ -124,8 +155,8 @@ fn field(row: &Row, index: usize, ty: &Type) -> Option<Value> {
                 .ok()?
                 .map(|n| n.to_string())
         ),
-        Type::FLOAT4 => read!(f32),
-        Type::FLOAT8 => read!(f64),
+        Type::FLOAT4 => float_value(row.try_get::<_, Option<f32>>(index).ok()?.map(f64::from)),
+        Type::FLOAT8 => float_value(row.try_get(index).ok()?),
         Type::JSON | Type::JSONB => read!(Value),
         Type::TIMESTAMP => json!(
             row.try_get::<_, Option<NaiveDateTime>>(index)
@@ -142,13 +173,41 @@ fn field(row: &Row, index: usize, ty: &Type) -> Option<Value> {
 }
 
 async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
+    let mut command = sql
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()?
+        .to_ascii_uppercase();
+    // RowStream exposes the affected count but drops the completion tag.
+    // Probe on this same serialized connection before COMMIT clears the failed state.
+    if matches!(command.as_str(), "COMMIT" | "END") {
+        command = match client.simple_query("SELECT 1").await {
+            Ok(_) => "COMMIT",
+            Err(e)
+                if e.code()
+                    == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION) =>
+            {
+                "ROLLBACK"
+            }
+            Err(_) => return None,
+        }
+        .to_owned();
+    }
     let stmt = client.prepare(sql).await.ok()?;
-    let dates: Vec<_> = stmt
-        .columns()
-        .iter()
-        .filter(|c| matches!(*c.type_(), Type::TIMESTAMP | Type::TIMESTAMPTZ))
-        .map(|c| c.name())
-        .collect();
+    // Only the last column of each name survives in the JavaScript object.
+    let mut columns = HashMap::new();
+    for (index, c) in stmt.columns().iter().enumerate() {
+        columns.insert(c.name(), (index, c.type_()));
+    }
+    let mut dates = Vec::new();
+    let mut floats = Vec::new();
+    for (&name, &(_, ty)) in &columns {
+        match *ty {
+            Type::TIMESTAMP | Type::TIMESTAMPTZ => dates.push(name),
+            Type::FLOAT4 | Type::FLOAT8 => floats.push(name),
+            _ => {}
+        }
+    }
     let values: Vec<_> = params.iter().map(Param).collect();
     let stream = client.query_raw(&stmt, values.iter()).await.ok()?;
     pin_mut!(stream);
@@ -156,23 +215,41 @@ async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
     let mut budget = BODY_LIMIT;
     while let Some(row) = stream.try_next().await.ok()? {
         if rows.len() >= 1024 {
-            return None;
+            return Some(json!({"limit":true}));
         }
         let mut obj = serde_json::Map::new();
-        for (i, c) in row.columns().iter().enumerate() {
-            obj.insert(c.name().to_owned(), field(&row, i, c.type_())?);
+        for (&name, &(i, ty)) in &columns {
+            obj.insert(name.to_owned(), field(&row, i, ty)?);
         }
-        budget = budget.checked_sub(serde_json::to_vec(&obj).ok()?.len())?;
+        let Some(remaining) = budget.checked_sub(serde_json::to_vec(&obj).ok()?.len()) else {
+            return Some(json!({"limit":true}));
+        };
+        budget = remaining;
         rows.push(obj);
     }
-    let command = sql.split_whitespace().next()?.to_ascii_uppercase();
-    Some(json!({"command":command,"rowCount":stream.rows_affected(),"rows":rows,"dates":dates}))
+    Some(
+        json!({"command":command,"rowCount":stream.rows_affected(),"rows":rows,"dates":dates,"floats":floats}),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::handler::Handler;
+    #[test]
+    fn bound_text_and_float_encoding() {
+        assert_eq!(param_text(&json!("true"), &Type::JSONB), r#""true""#);
+        assert_eq!(
+            param_text(
+                &json!(["a,b", null, "NULL", "a\"b", r"a\b"]),
+                &Type::TEXT_ARRAY
+            ),
+            r#"{"a,b",NULL,"NULL","a\"b","a\\b"}"#
+        );
+        assert_eq!(float_value(Some(f64::NAN)), "NaN");
+        assert_eq!(float_value(None), Value::Null);
+    }
+
     #[test]
     fn restrict_hosts() {
         assert!(local_config("postgres://u@127.0.0.1/db").is_some());
@@ -192,6 +269,24 @@ mod tests {
             const result=await c.query("insert into sample values ($1,$2) returning *",[input,new Date(12345)]);
             await c.query("rollback");
             const check=await c.query("select * from sample");
+            await c.query("begin");
+            try { await c.query("select 1/0"); } catch {}
+            if ((await c.query("commit;")).command !== "ROLLBACK") throw Error("aborted commit");
+            await c.query("begin");
+            if ((await c.query("COMMIT")).command !== "COMMIT") throw Error("commit");
+            const bound = await c.query("select $1::jsonb j, ($2::text[])[1] a, now() x, 'text'::text x", ["true",["a,b",null]]);
+            const {j,a,x} = bound.rows[0];
+            if (j !== "true" || a !== "a,b" || x !== "text") throw Error("typed values");
+            const floats = await c.query("select 'NaN'::real n, 'Infinity'::float8 p, '-Infinity'::real m, null::float8 z");
+            const {n,p,m,z} = floats.rows[0];
+            if (!Number.isNaN(n) || p !== Infinity || m !== -Infinity || z !== null) throw Error("floats");
+            for (const sql of ["insert into sample(data) select 'a' from generate_series(1,1025) returning data",
+                               "select repeat('a',1048576)"]) {
+                let code;
+                try { await c.query(sql); } catch (e) { code = e.code; }
+                if (code !== "RUSTJX_RESULT_LIMIT") throw Error("limit");
+            }
+            if ((await c.query("select count(*) n from sample")).rows[0].n !== "1025") throw Error("write");
             await c.release();
             let rejected=false;
             try{await c.query("select 1")}catch{rejected=true}

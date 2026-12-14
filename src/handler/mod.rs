@@ -52,8 +52,10 @@ mod tests {
           const copy = structuredClone(src);
           if (copy === src || copy.self !== copy || copy.date.getTime() !== 42 ||
               copy.bytes === src.bytes || copy.bytes[0] !== 9) throw Error("clone failed");
+          const fatal = new TextDecoder("utf-8",{fatal:true});
+          if (fatal.decode(new Uint8Array([65])) !== "A") throw Error("valid UTF-8 rejected");
           let rejected = false;
-          try { new TextDecoder("utf-8",{fatal:true}).decode(new Uint8Array([255])); }
+          try { fatal.decode(new Uint8Array([255])); }
           catch { rejected = true; }
           if (!rejected) throw Error("invalid UTF-8 accepted");
           const u = new URL("../c?x=1", "https://example.com/a/b");
@@ -67,6 +69,43 @@ mod tests {
         assert_eq!(
             value.to_rust_string_lossy(scope),
             "https://example.com/c?x=1&x=a+b|2|true|世界|ok"
+        );
+    }
+    #[test]
+    fn buffered_web_mutations() {
+        let mut isolate = crate::v8_renderer::handler_isolate();
+        v8::scope!(let scope,&mut isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        install_web(scope).unwrap();
+        eval(scope, r#"
+          const u = new URL("http://x.test/?old");
+          const params = u.searchParams;
+          u.protocol = "https:"; u.host = "a.test:8080"; u.hostname = "b.test";
+          u.username = "user"; u.password = "pass";
+          if (u.host !== "b.test:8080") throw Error("host");
+          u.port = "9000"; u.search = "?a=1"; u.pathname = "/b";
+          params.append("b","2");
+          if (params !== u.searchParams || u.href !== "https://user:pass@b.test:9000/b?a=1&b=2") throw Error("url");
+          const h = new Headers([["set-cookie","a"],["set-cookie","b"]]);
+          function rejects(fn) {
+            try { fn(); } catch(e) { if (e instanceof TypeError) return; }
+            throw Error("missing TypeError");
+          }
+          rejects(() => h.set("set-cookie","a\nb"));
+          if (h.getSetCookie().join() !== "a,b") throw Error("cookies");
+          rejects(() => Response.json(undefined));
+          Response.json(null);
+          if (atob("YR==") !== "a" || atob("YR") !== "a") throw Error("base64");
+          rejects(() => atob("Y==="));
+          let form = "";
+          new Response("a=ok",{headers:{"content-type":"Application/X-Www-Form-Urlencoded; charset=utf-8"}})
+            .formData().then(data => form = data.get("a"));
+        "#).unwrap();
+        scope.perform_microtask_checkpoint();
+        assert_eq!(
+            eval(scope, "form").unwrap().to_rust_string_lossy(scope),
+            "ok"
         );
     }
     #[test]
