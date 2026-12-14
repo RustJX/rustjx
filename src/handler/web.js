@@ -145,7 +145,7 @@
       const type = this.headers.get("content-type")?.split(";",1)[0].trim().toLowerCase();
       if (type !== "application/x-www-form-urlencoded")
         throw new TypeError("Only URL encoded forms are supported");
-      return new URLSearchParams(await this.text());
+      return new URLSearchParams(native("params", await this.text()));
     }
   }
   class Request extends Body {
@@ -155,7 +155,9 @@
       const url = new URL(src?.url ?? input);
       if (url.username || url.password) throw new TypeError("Credentials in URL");
       this.url = url.href;
-      this.method = String(init.method ?? src?.method ?? "GET").toUpperCase();
+      const method = String(init.method ?? src?.method ?? "GET");
+      const upper = method.toUpperCase();
+      this.method = ["DELETE","GET","HEAD","OPTIONS","POST","PUT"].includes(upper) ? upper : method;
       if (this.body && ["GET","HEAD"].includes(this.method)) throw new TypeError("Unexpected body");
       this.signal = init.signal ?? src?.signal;
     }

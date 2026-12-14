@@ -70,9 +70,12 @@ mod tests {
           Response.json(null);
           if (atob("YR==") !== "a" || atob("YR") !== "a") throw Error("base64");
           rejects(() => atob("Y==="));
+          const req = new Request("https://x.test",{method:"Custom"});
+          if (req.clone().method !== "Custom" || new Request(req,{method:"post"}).method !== "POST") throw Error("method");
+          if (new Headers({x:" \xa0ok\xa0\t"}).get("x") !== "\xa0ok\xa0") throw Error("opaque byte");
           let form = "";
-          new Response("a=ok",{headers:{"content-type":"Application/X-Www-Form-Urlencoded; charset=utf-8"}})
-            .formData().then(data => form = data.get("a"));
+          new Response("?a=ok",{headers:{"content-type":"Application/X-Www-Form-Urlencoded; charset=utf-8"}})
+            .formData().then(data => form = data.get("?a"));
         "#).unwrap();
         scope.perform_microtask_checkpoint();
         assert_eq!(
