@@ -279,7 +279,16 @@ impl Handler {
         ctx.global(tc)
             .set(tc, key.into(), func.into())
             .ok_or("binding failed")?;
-        eval(tc, include_str!("runtime.js")).ok_or("runtime initialization")?;
+        eval(
+            tc,
+            concat!(
+                "(() => {\n",
+                include_str!("dispatch.js"),
+                include_str!("runtime.js"),
+                "\n})();"
+            ),
+        )
+        .ok_or("runtime initialization")?;
         #[cfg(feature = "postgres")]
         let clients = super::postgres::Connections::default();
         #[cfg(feature = "postgres")]

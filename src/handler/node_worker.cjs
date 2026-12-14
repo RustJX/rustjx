@@ -17,15 +17,19 @@ async function execute({source, input, env}) {
     load(entry, entry.exports, createRequire(file), file, process.cwd());
     endpoint = entry.exports;
   }
-  const method = input.method ?? "GET";
-  const request = new Request(input.url, {
-    method,
-    headers: input.headers,
-    body: input.body == null ? null : Uint8Array.from(input.body)
-  });
-  const handler = endpoint[method] ?? endpoint.default;
-  if (typeof handler !== "function") return {status:405, headers:[], body:[]};
-  const response = await handler(request, Object.freeze(env));
+  let request;
+  try {
+    request = new Request(input.url, {
+      method: input.method ?? "GET",
+      headers: input.headers,
+      body: input.body == null ? null : Uint8Array.from(input.body)
+    });
+  } catch (error) {
+    // Invalid Fetch input (including TRACE) is local to this exchange.
+    if (!(error instanceof TypeError)) throw error;
+    return {status:400, headers:[], body:[]};
+  }
+  const response = await dispatchRequest(endpoint, request, env);
   if (!(response instanceof Response)) throw Error("Expected Response");
   const headers = [];
   for (const [k,v] of response.headers) {

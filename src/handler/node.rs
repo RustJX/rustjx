@@ -38,7 +38,7 @@ impl Worker {
             .args([
                 "--input-type=commonjs",
                 "--eval",
-                include_str!("node_worker.cjs"),
+                concat!(include_str!("dispatch.js"), include_str!("node_worker.cjs")),
             ])
             .env_clear()
             .stdin(Stdio::piped())
@@ -132,7 +132,17 @@ impl NodeEndpoint {
             worker.reaper = Some(tokio::spawn(async move {
                 sleep(idle).await;
                 if let Some(slot) = weak.upgrade() {
-                    slot.lock().await.take();
+                    let mut slot = slot.lock().await;
+                    // An aborted task may already be running. Only the timer
+                    // assigned to this idle period may remove the worker.
+                    if slot
+                        .as_ref()
+                        .and_then(|w| w.reaper.as_ref())
+                        .map(JoinHandle::id)
+                        == Some(tokio::task::id())
+                    {
+                        slot.take();
+                    }
                 }
             }));
             *slot = Some(worker);
@@ -189,6 +199,73 @@ mod tests {
         .api("/v8", native.routes(origin).unwrap())
         .api("/node", node.routes(origin).unwrap())
         .into_router(origin.parse().unwrap())
+    }
+
+    async fn check_dispatch(h: &Handler) {
+        for (method, expected) in [
+            ("post", "POST"),
+            ("Custom", "exact"),
+            ("custom", "fallback"),
+            ("constructor", "fallback"),
+            ("toString", "fallback"),
+        ] {
+            let out = h
+                .run(json!({"url":"https://example.test/","method":method}))
+                .await
+                .unwrap();
+            assert_eq!(out["status"], 200);
+            assert_eq!(out["body"], json!(expected.as_bytes()));
+        }
+    }
+
+    const EXPORTS: &str = r#"({
+        message:"fallback",
+        default(){return new Response(this.message)},
+        POST(r){return new Response(r.method)},
+        Custom(){return new Response("exact")}
+    })"#;
+
+    #[tokio::test]
+    async fn native_method_selection_and_allow() {
+        let h = Handler::new(format!("const RustJXHandler={EXPORTS}"), json!({})).unwrap();
+        check_dispatch(&h).await;
+        let h = Handler::new(
+            "const RustJXHandler={GET(){}, Custom(){}, post(){}, metadata:1}",
+            json!({}),
+        )
+        .unwrap();
+        let out = h
+            .run(json!({"url":"https://example.test","method":"toString"}))
+            .await
+            .unwrap();
+        assert_eq!(out["status"], 405);
+        assert_eq!(out["headers"], json!([["allow", "GET, Custom"]]));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_NODE_BIN"]
+    async fn node_method_selection_and_bad_request_reuse() {
+        let h = Handler::auto(
+            format!("{}module.exports={EXPORTS}", super::super::NODE_MARKER),
+            json!({}),
+            executable(),
+        )
+        .unwrap();
+        check_dispatch(&h).await;
+        let h = Handler::auto(NODE, json!({}), executable()).unwrap();
+        let run = |method: &str| h.run(json!({"url":"https://example.test","method":method}));
+        let body = |out: Value| {
+            let bytes: Vec<u8> = serde_json::from_value(out["body"].clone()).unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+        let first = body(run("POST").await.unwrap());
+        assert_eq!(run("TRACE").await.unwrap()["status"], 400);
+        let rejected = run("constructor").await.unwrap();
+        assert_eq!(rejected["status"], 405);
+        assert_eq!(rejected["headers"], json!([["allow", "POST"]]));
+        let next = body(run("post").await.unwrap());
+        assert_eq!(next[0], first[0]);
+        assert_eq!(next[1], 2);
     }
 
     #[tokio::test]
@@ -340,5 +417,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), 405);
+        assert_eq!(res.headers()["allow"], "POST");
     }
 }
