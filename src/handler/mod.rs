@@ -86,6 +86,29 @@ mod tests {
           if (u.search !== "?tag=blue" || params.has("tag","red")) throw Error("selective delete");
           params.delete("tag",undefined);
           if (u.search) throw Error("delete all");
+          u.search = "?a=1&b=2";
+          rejects(() => params.set("a", Object.create(null)));
+          if (params.get("a") !== "1" || u.search !== "?a=1&b=2") throw Error("non-atomic set");
+          const it = params.keys();
+          if (it.next().value !== "a") throw Error("key");
+          params.delete("b");
+          if (!it.next().done) throw Error("stale iterator");
+          params.append("b","2");
+          const seen = [];
+          params.forEach((v,k) => { seen.push(k); params.delete("b"); });
+          if (seen.join() !== "a") throw Error("stale forEach");
+          const original = new Request(req,{method:"POST",body:"x"});
+          const copyBody = original.clone();
+          new Request(original,{body:"y"});
+          rejects(() => new Request(original,{method:"GET"}));
+          if (original.bodyUsed) throw Error("early transfer");
+          const moved = new Request(original);
+          if (!original.bodyUsed || copyBody.bodyUsed || moved.bodyUsed) throw Error("transfer");
+          rejects(() => original.clone());
+          rejects(() => new Request(original));
+          let texts;
+          Promise.all([copyBody.text(),moved.text(),original.text().catch(()=>"used")])
+            .then(v => texts = v.join(","));
           let bom = "";
           new Response("\ufeffa=kept",{headers:{"content-type":"application/x-www-form-urlencoded"}})
             .formData().then(data => bom = data.get("\ufeffa"));
@@ -94,6 +117,10 @@ mod tests {
             .formData().then(data => form = data.get("?a"));
         "#).unwrap();
         scope.perform_microtask_checkpoint();
+        assert_eq!(
+            eval(scope, "texts").unwrap().to_rust_string_lossy(scope),
+            "x,x,used"
+        );
         assert_eq!(
             eval(scope, "bom").unwrap().to_rust_string_lossy(scope),
             "kept"
