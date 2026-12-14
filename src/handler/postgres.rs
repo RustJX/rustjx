@@ -379,6 +379,25 @@ mod tests {
                 try { await c.query(sql,[param]); } catch { failed = true; }
                 if (!failed) throw Error("silently coerced parameter");
             }
+            // Invalid input rejects only its own query, before it enters the host batch.
+            const bad = [
+                ["select 1 -- \ud800", []],
+                ["select $1::text", ["\udc00"]],
+                ["select $1::jsonb", [{nested:["\ud800"]}]],
+                ["select $1::jsonb", [{"\ud800":1}]],
+                ["insert into sample(data) values ($1)", [()=>1]],
+                ["insert into sample(data) values ($1)", [Symbol("value")]],
+                ["select $1::jsonb", [{nested:()=>1}]],
+                ["select $1::jsonb", [[Symbol("value")]]]
+            ];
+            const outcomes = await Promise.allSettled([
+                ...bad.map(([sql,args])=>c.query(sql,args)),
+                c.query("select $1::text s, $2::text z", ["\ud83d\ude00",null])
+            ]);
+            const good = outcomes.pop();
+            if (!outcomes.every(r=>r.status==="rejected" && r.reason instanceof TypeError) ||
+                good.value.rows[0].s !== "😀" || good.value.rows[0].z !== null)
+                throw Error("query validation");
             const numeric = await c.query("select ($1::int8[])[1] n, ($2::float8[])[2] p, $3::jsonb j",
                 [[12n],[0,Infinity],{value:null}]);
             if (numeric.rows[0].n !== "12" || numeric.rows[0].p !== Infinity || numeric.rows[0].j.value !== null)

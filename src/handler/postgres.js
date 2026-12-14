@@ -6,11 +6,18 @@
       return {
         async query(sql, params = []) {
           if (released) throw new Error("Client already released");
+          if (typeof sql !== "string" || !sql.isWellFormed())
+            throw new TypeError("Invalid SQL string");
           // Serialize inside the query promise so unsupported values reject
           // this call instead of interrupting the entire host job batch.
           const values = params.map(param => {
             let specialNumber = false;
             const [value] = JSON.parse(JSON.stringify([param], function(key, v) {
+              // Rust rejects unpaired surrogates while decoding the entire batch.
+              if (!key.isWellFormed() || (typeof v === "string" && !v.isWellFormed()))
+                throw new TypeError("Invalid PostgreSQL parameter string");
+              if (typeof v === "function" || typeof v === "symbol")
+                throw new TypeError("Unsupported PostgreSQL parameter");
               // Date.toJSON runs first and would silently bind an invalid date as NULL.
               if (v === null && this[key] instanceof Date) throw new TypeError("Invalid date");
               if (typeof v === "bigint" || (typeof v === "number" && !Number.isFinite(v))) {
