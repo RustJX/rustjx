@@ -213,8 +213,13 @@ impl Handler {
         deadline: Instant,
     ) -> Result<Value> {
         let handler = self.clone();
-        let mut worker = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+        // The caller owns admission until a worker actually starts. Cancelling
+        // a queued job frees its slot even while the blocking pool is full.
+        let admission = Arc::new(permit);
+        let queued = Arc::downgrade(&admission);
+        let mut workers = tokio::task::JoinSet::new();
+        workers.spawn_blocking(move || {
+            let _permit = queued.upgrade().ok_or("handler cancelled")?;
             if Instant::now() >= deadline {
                 return Err("handler deadline");
             }
@@ -231,14 +236,13 @@ impl Handler {
             watchdog.abort();
             result
         });
-        match timeout_at(deadline, &mut worker).await {
-            Ok(result) => result.map_err(|_| "handler worker failed")?,
-            Err(_) => {
-                // Abort queued tasks. The watchdog interrupts an already running isolate.
-                worker.abort();
-                Err("handler deadline")
-            }
-        }
+        // Dropping the JoinSet aborts queued work on timeout or caller drop.
+        // An already running isolate retains its permit and independent watchdog.
+        timeout_at(deadline, workers.join_next())
+            .await
+            .map_err(|_| "handler deadline")?
+            .ok_or("missing handler worker")?
+            .map_err(|_| "handler worker failed")?
     }
 
     fn execute(
@@ -474,6 +478,57 @@ mod tests {
         .unwrap();
         let out = h.run(json!({"url":"https://example.test/"})).await.unwrap();
         assert_eq!(out["body"], json!(b"text/plain"));
+    }
+
+    #[tokio::test]
+    async fn default_signal_and_abort_reason() {
+        let h = Handler::new(r#"const RustJXHandler={default:async r=>{
+            if (!(r.signal instanceof AbortSignal) || r.signal.aborted) throw Error("missing signal");
+            r.signal.throwIfAborted();
+            const c = new AbortController();
+            const req = new Request(r.url, {signal:c.signal});
+            c.abort();
+            const reason = c.signal.reason;
+            if (!(reason instanceof DOMException) || reason.name !== "AbortError" ||
+                reason.code !== 20 || req.signal.reason !== reason) throw Error("wrong reason");
+            try { await fetch(req); } catch (e) {
+                if (e === reason) return new Response("ok");
+            }
+            throw Error("fetch did not propagate reason");
+        }}"#, json!({})).unwrap();
+        let out = h.run(json!({"url":"https://example.test/"})).await.unwrap();
+        assert_eq!(out["body"], json!(b"ok"));
+    }
+
+    #[test]
+    fn dropping_a_queued_request_releases_its_slot_immediately() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let blocker =
+                tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(3)));
+            let h = Handler::new(
+                "const RustJXHandler={default:()=>new Response()}",
+                json!({}),
+            )
+            .unwrap();
+            let available = h.slots.available_permits();
+            let mut call = Box::pin(h.run(json!({"url":"https://example.test/"})));
+            tokio::select! {
+                biased;
+                _ = &mut call => panic!("worker started while pool was busy"),
+                _ = std::future::ready(()) => {}
+            }
+            assert_eq!(h.slots.available_permits(), available - 1);
+            drop(call);
+            assert_eq!(h.slots.available_permits(), available);
+            tx.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+        });
     }
 
     #[test]
