@@ -27,13 +27,57 @@ pub(super) struct NodeEndpoint {
     deadline: Duration,
 }
 
+#[cfg(unix)]
+type Channel = tokio::net::UnixStream;
+#[cfg(windows)]
+type Channel = tokio::net::windows::named_pipe::NamedPipeServer;
+
 struct Worker {
     child: Child,
+    channel: Channel,
     reaper: Option<JoinHandle<()>>,
 }
 
 impl Worker {
-    fn start(executable: &Path) -> io::Result<Self> {
+    async fn start(executable: &Path) -> io::Result<Self> {
+        // Bootstrap over inherited stdin. Authenticate the local peer before
+        // sending any bundle, configuration or request bytes.
+        use ring::rand::{SecureRandom, SystemRandom};
+        let random = || {
+            let mut bytes = [0u8; 32];
+            SystemRandom::new()
+                .fill(&mut bytes)
+                .map_err(|_| io::Error::other("worker randomness"))?;
+            Ok::<_, io::Error>(bytes)
+        };
+        let token = random()?;
+        #[cfg(unix)]
+        let (_dir, path, accept) = {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::Builder::new()
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir()?;
+            let path = dir.path().join("ipc");
+            let listener = tokio::net::UnixListener::bind(&path)?;
+            (dir, path, async move {
+                listener.accept().await.map(|(socket, _)| socket)
+            })
+        };
+        #[cfg(windows)]
+        let (path, accept) = {
+            use tokio::net::windows::named_pipe::ServerOptions;
+            let name = u128::from_le_bytes(random()?[..16].try_into().unwrap());
+            let path = format!(r"\\.\pipe\rustjx-{name:032x}");
+            let pipe = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&path)?;
+            (path, async move {
+                pipe.connect().await?;
+                Ok::<_, io::Error>(pipe)
+            })
+        };
+        let bootstrap = serde_json::to_vec(&(path, token))?;
         let mut command = Command::new(executable);
         command.env_clear();
         // Keep only OS paths required for Windows process initialization.
@@ -43,19 +87,33 @@ impl Worker {
                 command.env(key, value);
             }
         }
-        let child = command
+        let mut child = command
             .args([
                 "--input-type=commonjs",
                 "--eval",
                 concat!(include_str!("dispatch.js"), include_str!("node_worker.cjs")),
             ])
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()?;
+        let mut stdin = child.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
+        stdin.write_all(&bootstrap).await?;
+        stdin.shutdown().await?;
+        drop(stdin);
+        let mut channel = tokio::select! {
+            result = accept => result?,
+            _ = child.wait() => return Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        let mut received = [0; 32];
+        channel.read_exact(&mut received).await?;
+        if received != token {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         Ok(Self {
             child,
+            channel,
             reaper: None,
         })
     }
@@ -65,20 +123,14 @@ impl Worker {
         if bytes.len() > 32 * BODY_LIMIT {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let input = self.child.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?;
-        input.write_u32(bytes.len() as u32).await?;
-        input.write_all(&bytes).await?;
-        let output = self
-            .child
-            .stdout
-            .as_mut()
-            .ok_or(io::ErrorKind::BrokenPipe)?;
-        let len = output.read_u32().await? as usize;
+        self.channel.write_u32(bytes.len() as u32).await?;
+        self.channel.write_all(&bytes).await?;
+        let len = self.channel.read_u32().await? as usize;
         if len > 5 * BODY_LIMIT {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut bytes = vec![0; len];
-        output.read_exact(&mut bytes).await?;
+        self.channel.read_exact(&mut bytes).await?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 }
@@ -133,7 +185,7 @@ impl NodeEndpoint {
                 None => {
                     message["source"] = Value::String(source.to_owned());
                     stage = "worker startup";
-                    let worker = Worker::start(&self.executable)?;
+                    let worker = Worker::start(&self.executable).await?;
                     stage = "worker communication";
                     worker
                 }
@@ -284,6 +336,30 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires RUSTJX_NODE_BIN"]
+    async fn raw_stdio_writes_do_not_interleave_with_worker_frames() {
+        let h = Handler::auto(
+            r#"// rustjx:runtime=nodejs
+            const {writeSync} = require("node:fs");
+            writeSync(1, "initializing\n");
+            let n = 0;
+            exports.GET = () => {
+                writeSync(1, "direct stdout\n");
+                writeSync(2, "direct stderr\n");
+                return new Response(String(++n));
+            };
+        "#,
+            json!({}),
+            executable(),
+        )
+        .unwrap();
+        for expected in [b"1", b"2"] {
+            let out = h.run(json!({"url":"https://example.test/"})).await.unwrap();
+            assert_eq!(out["body"], json!(expected));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_NODE_BIN"]
     async fn node_copies_reused_stream_chunks() {
         let h = Handler::auto(
             r#"// rustjx:runtime=nodejs
@@ -316,7 +392,7 @@ mod tests {
             ("exports.GET=()=>null", "response"),
         ] {
             let input = json!({"url":"https://example.test/"});
-            let mut worker = Worker::start(&executable()).unwrap();
+            let mut worker = Worker::start(&executable()).await.unwrap();
             let reply = worker
                 .exchange(&json!({"source":code, "env":{}, "input":input}))
                 .await

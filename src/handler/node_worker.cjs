@@ -1,11 +1,8 @@
 // Private length-prefixed protocol. Application logging must never enter it.
-const { Console } = require("node:console");
+const { createConnection } = require("node:net");
 const { once } = require("node:events");
 const { join } = require("node:path");
 const { createRequire } = require("node:module");
-const send = process.stdout.write.bind(process.stdout);
-process.stdout.write = process.stderr.write.bind(process.stderr);
-globalThis.console = new Console(process.stderr);
 const limit = 1024 * 1024;
 let endpoint;
 let stage;
@@ -54,9 +51,15 @@ async function execute({source, input, env}) {
 }
 
 async function serve() {
+  const bootstrap = [];
+  for await (const chunk of process.stdin) bootstrap.push(chunk);
+  const [path, token] = JSON.parse(Buffer.concat(bootstrap).toString("utf8"));
+  const channel = createConnection({path});
+  await once(channel, "connect");
+  channel.write(Buffer.from(token));
   const size = Buffer.alloc(4);
   let frame = size, used = 0;
-  for await (const chunk of process.stdin) {
+  for await (const chunk of channel) {
     let offset = 0;
     while (offset < chunk.length) {
       const n = chunk.copy(frame, used, offset);
@@ -75,7 +78,7 @@ async function serve() {
       const result = await execute(message).catch(() => ({workerError:stage}));
       const bytes = Buffer.from(JSON.stringify(result));
       size.writeUInt32BE(bytes.length);
-      if (!send(Buffer.concat([size,bytes]))) await once(process.stdout,"drain");
+      if (!channel.write(Buffer.concat([size,bytes]))) await once(channel,"drain");
       if (result.workerError) return;
       frame = size;
     }

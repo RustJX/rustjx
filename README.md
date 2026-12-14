@@ -248,8 +248,9 @@ let app = app
   await in bundled sources is unsupported. The worker starts with a cleared
   process environment except for Windows startup paths (`SystemRoot`, `TEMP`,
   `TMP`) on Windows. Read explicitly passed configuration from the second
-  handler argument. Standard output is reserved for framed IPC. Application
-  logs are discarded. The host writes a fixed failure category to stderr
+  handler argument. The worker receives a one-time handshake over stdin.
+  Framed messages use a private Unix socket or Windows named pipe. Application
+  stdout and stderr are discarded. The host writes a fixed failure category to stderr
   without exception text, request data or configuration. Frames are capped
   at 32 MiB in and 5 MiB out.
 - Each request has a 15-second execution budget including worker queueing.
