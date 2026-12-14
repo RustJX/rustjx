@@ -142,7 +142,9 @@
   class FormData extends URLSearchParams {}
   class Blob {
     constructor(parts = [], {type = ""} = {}) {
-      const chunks = parts.map(p => p instanceof Blob ? p._bytes :
+      if (parts == null || typeof parts[Symbol.iterator] !== "function" || typeof parts === "string")
+        throw new TypeError("Expected iterable Blob parts");
+      const chunks = Array.from(parts, p => p instanceof Blob ? p._bytes :
         ArrayBuffer.isView(p) ? new Uint8Array(p.buffer, p.byteOffset, p.byteLength) :
         p instanceof ArrayBuffer ? new Uint8Array(p) : new TextEncoder().encode(p));
       this.size = chunks.reduce((n, c) => n + c.length, 0);
