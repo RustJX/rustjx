@@ -1,5 +1,6 @@
 (() => {
   const convert = globalThis.__rjxConvert;
+  const KeyBytes = Uint8Array;
   function apply(op, args, key) {
     // The host receives the opaque key separately from the serializable data.
     const out = convert("crypto", JSON.stringify(args), op, key);
@@ -45,7 +46,8 @@
   const subtle = {
     async digest(alg, data) { return apply("digest", {hash:name(alg),data:bytes(data)}); },
     async importKey(format, data, alg, extractable, usages) {
-      const raw = byteView(data);
+      // Snapshot just the input range before an algorithm getter can mutate it.
+      const raw = new KeyBytes(byteView(data));
       const algorithm = {name:name(alg), length:raw.length * 8};
       let allowed;
       if (algorithm.name === "HMAC") {
