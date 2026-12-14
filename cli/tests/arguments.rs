@@ -24,4 +24,10 @@ fn help_prints_usage_and_succeeds() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     assert!(output.stdout.starts_with(b"Usage: cargo rustjx"));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("check"), "unexpected help: {stdout}");
+    assert!(
+        stdout.contains("npm install --save-dev typescript"),
+        "unexpected help: {stdout}"
+    );
 }
