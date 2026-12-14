@@ -59,12 +59,14 @@
       this.#change?.();
     }
     set(k,v) {
-      const i = this.#pairs.findIndex(([n]) => n === String(k));
-      this.#pairs = this.#pairs.filter(([n]) => n !== String(k));
-      this.#pairs.splice(i < 0 ? this.size : i,0,[String(k),String(v)]);
+      k = String(k);
+      v = String(v);
+      const i = this.#pairs.findIndex(([n]) => n === k);
+      this.#pairs = this.#pairs.filter(([n]) => n !== k);
+      this.#pairs.splice(i < 0 ? this.size : i,0,[k,v]);
       this.#change?.();
     }
-    *entries() { for (const pair of this.#pairs) yield [...pair]; }
+    *entries() { for (let i = 0; i < this.size; i++) yield [...this.#pairs[i]]; }
     *keys() { for (const [k] of this) yield k; }
     *values() { for (const [,v] of this) yield v; }
     [Symbol.iterator]() { return this.entries(); }
@@ -233,12 +235,9 @@
   class Request extends Body {
     constructor(input, init = {}, limit = Infinity) {
       const src = input instanceof Request ? input : undefined;
-      let body = init.body;
-      if (body == null && src) {
-        if (src.bodyUsed) throw new TypeError("Body already used");
-        body = src.body;
-      }
-      super(body,init.headers ?? src?.headers,limit);
+      const replacement = init.body;
+      if (replacement == null && src?.bodyUsed) throw new TypeError("Body already used");
+      super(replacement ?? src?.body,init.headers ?? src?.headers,limit);
       const url = new URL(src?.url ?? input);
       if (url.username || url.password) throw new TypeError("Credentials in URL");
       this.url = url.href;
@@ -249,8 +248,13 @@
       this.method = ["DELETE","GET","HEAD","OPTIONS","POST","PUT"].includes(upper) ? upper : method;
       if (this.body && ["GET","HEAD"].includes(this.method)) throw new TypeError("Unexpected body");
       this.signal = init.signal ?? src?.signal;
+      // Transfer only after all constructor checks and option reads succeed.
+      if (replacement == null && src?.body != null) src.bodyUsed = true;
     }
-    clone() { return new Request(this); }
+    clone() {
+      if (this.bodyUsed) throw new TypeError("Body already used");
+      return new Request(this, {body:this.body});
+    }
   }
   class Response extends Body {
     constructor(body = null, init = {}) {
