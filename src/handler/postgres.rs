@@ -261,6 +261,17 @@ impl std::io::Write for Remaining {
     }
 }
 
+// Keep the client slot locked until the rejected query finishes. A later
+// message in the same response can still trip the wire limit and close it.
+// Discard remaining rows without decoding or retaining their values.
+async fn reject_result(
+    mut stream: std::pin::Pin<&mut tokio_postgres::RowStream>,
+    error: Value,
+) -> Option<Value> {
+    while let Ok(Some(_)) = stream.try_next().await {}
+    Some(error)
+}
+
 async fn query(conn: &Connection, sql: &str, params: &[Value]) -> Option<Value> {
     let mut command = leading_command(sql)?;
     let client = &conn.client;
@@ -305,20 +316,20 @@ async fn query(conn: &Connection, sql: &str, params: &[Value]) -> Option<Value> 
     let mut budget = Remaining(BODY_LIMIT - 2); // opening and closing brackets
     while let Some(row) = stream.try_next().await.ok()? {
         if rows.len() >= 1024 {
-            return Some(json!({"limit":true}));
+            return reject_result(stream.as_mut(), json!({"limit":true})).await;
         }
         let mut obj = serde_json::Map::new();
         for &(name, i, decode) in &fields {
             let Some(value) = decode(&row, i) else {
                 // The server may already have applied a write with RETURNING.
-                return Some(json!({"decodeFailed":true}));
+                return reject_result(stream.as_mut(), json!({"decodeFailed":true})).await;
             };
             obj.insert(name.to_owned(), value);
         }
         if (!rows.is_empty() && std::io::Write::write_all(&mut budget, b",").is_err())
             || serde_json::to_writer(&mut budget, &obj).is_err()
         {
-            return Some(json!({"limit":true}));
+            return reject_result(stream.as_mut(), json!({"limit":true})).await;
         }
         rows.push(obj);
     }
@@ -445,6 +456,40 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<Value>(&bytes).unwrap(),
             json!({"rejected":true,"n":"0","last":42,"completed":true})
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_TEST_DATABASE_URL pointing at disposable PostgreSQL"]
+    async fn late_wire_overflow_belongs_to_the_rejected_query() {
+        let handler = Handler::new(
+            r#"const RustJXHandler={default:async()=>{
+                const c=await RustJX.postgres().connect();
+                // Send enough small rows to flush the row limit before the large message.
+                let first, second;
+                try {
+                    await c.query(`select case when i <= 1536 then repeat('x',256)
+                        else (select repeat('y',2097152) from pg_sleep(0.1)) end as x
+                        from generate_series(1,1537) as i`);
+                } catch (e) { first = [e.code, e.connectionClosed]; }
+                try { await c.query("select 1"); }
+                catch (e) { second = e.code !== "RUSTJX_RESULT_LIMIT"; }
+                await c.release();
+                return Response.json([first,second]);
+            }}"#,
+            json!({}),
+        )
+        .unwrap()
+        .postgres(&std::env::var("RUSTJX_TEST_DATABASE_URL").unwrap())
+        .unwrap();
+        let out = handler
+            .run(json!({"url":"https://example.test/"}))
+            .await
+            .unwrap();
+        let bytes: Vec<u8> = serde_json::from_value(out["body"].clone()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!([["RUSTJX_RESULT_LIMIT", true], true])
         );
     }
 
