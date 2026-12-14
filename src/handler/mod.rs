@@ -77,11 +77,27 @@ mod tests {
           const req = new Request("https://x.test",{method:"Custom"});
           if (req.clone().method !== "Custom" || new Request(req,{method:"post"}).method !== "POST") throw Error("method");
           if (new Headers({x:" \xa0ok\xa0\t"}).get("x") !== "\xa0ok\xa0") throw Error("opaque byte");
+          for (const method of ["", "bad method", "trace", "Track", "CONNECT", "K"]) {
+            rejects(() => new Request(req,{method}));
+          }
+          rejects(() => h.set("K", "bad"));
+          u.search = "?tag=red&tag=blue&tag=red";
+          params.delete("tag","red");
+          if (u.search !== "?tag=blue" || params.has("tag","red")) throw Error("selective delete");
+          params.delete("tag",undefined);
+          if (u.search) throw Error("delete all");
+          let bom = "";
+          new Response("\ufeffa=kept",{headers:{"content-type":"application/x-www-form-urlencoded"}})
+            .formData().then(data => bom = data.get("\ufeffa"));
           let form = "";
           new Response("?a=ok",{headers:{"content-type":"Application/X-Www-Form-Urlencoded; charset=utf-8"}})
             .formData().then(data => form = data.get("?a"));
         "#).unwrap();
         scope.perform_microtask_checkpoint();
+        assert_eq!(
+            eval(scope, "bom").unwrap().to_rust_string_lossy(scope),
+            "kept"
+        );
         assert_eq!(
             eval(scope, "form").unwrap().to_rust_string_lossy(scope),
             "ok"
