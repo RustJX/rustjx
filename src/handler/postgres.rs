@@ -14,7 +14,7 @@ use tokio::sync::Mutex;
 use tokio_postgres::{
     Client, Config, Row,
     config::Host,
-    types::{Format, IsNull, Kind, ToSql, Type, to_sql_checked},
+    types::{Format, IsNull, Kind, Timestamp, ToSql, Type, to_sql_checked},
 };
 
 pub(super) fn local_config(dsn: &str) -> Option<Config> {
@@ -37,6 +37,7 @@ struct Connection {
     client: Client,
     driver: tokio::task::JoinHandle<()>,
     overflow: Arc<AtomicBool>,
+    rolled_back: Arc<AtomicBool>,
 }
 impl Drop for Connection {
     fn drop(&mut self) {
@@ -89,12 +90,7 @@ impl Connections {
             }
             "pg.query" => {
                 let conn = slot.as_ref()?;
-                let result = query(
-                    &conn.client,
-                    data["sql"].as_str()?,
-                    data["params"].as_array()?,
-                )
-                .await;
+                let result = query(conn, data["sql"].as_str()?, data["params"].as_array()?).await;
                 if conn.overflow.swap(false, Ordering::AcqRel) {
                     return Some(json!({"limit":true, "closed":true}));
                 }
@@ -168,6 +164,15 @@ fn float_value(value: Option<f64>) -> Value {
     }
 }
 
+fn timestamp<T>(value: Option<Timestamp<T>>, millis: impl FnOnce(T) -> i64) -> Value {
+    match value {
+        None => Value::Null,
+        Some(Timestamp::PosInfinity) => json!("Infinity"),
+        Some(Timestamp::NegInfinity) => json!("-Infinity"),
+        Some(Timestamp::Value(time)) => json!(millis(time)),
+    }
+}
+
 type Decoder = fn(&Row, usize) -> Option<Value>;
 
 fn decoder(ty: &Type) -> Option<Decoder> {
@@ -196,18 +201,14 @@ fn decoder(ty: &Type) -> Option<Decoder> {
         Type::FLOAT8 => |row, index| Some(float_value(row.try_get(index).ok()?)),
         Type::JSON | Type::JSONB => read!(Value),
         Type::TIMESTAMP => |row, index| {
-            Some(json!(
-                row.try_get::<_, Option<NaiveDateTime>>(index)
-                    .ok()?
-                    .map(|t| t.and_utc().to_rfc3339())
-            ))
+            Some(timestamp(row.try_get(index).ok()?, |t: NaiveDateTime| {
+                t.and_utc().timestamp_millis()
+            }))
         },
         Type::TIMESTAMPTZ => |row, index| {
-            Some(json!(
-                row.try_get::<_, Option<DateTime<Utc>>>(index)
-                    .ok()?
-                    .map(|t| t.to_rfc3339())
-            ))
+            Some(timestamp(row.try_get(index).ok()?, |t: DateTime<Utc>| {
+                t.timestamp_millis()
+            }))
         },
         _ => return None,
     })
@@ -260,23 +261,9 @@ impl std::io::Write for Remaining {
     }
 }
 
-async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
+async fn query(conn: &Connection, sql: &str, params: &[Value]) -> Option<Value> {
     let mut command = leading_command(sql)?;
-    // RowStream exposes the affected count but drops the completion tag.
-    // Probe on this same serialized connection before COMMIT clears the failed state.
-    if matches!(command.as_str(), "COMMIT" | "END") {
-        command = match client.simple_query("SELECT 1").await {
-            Ok(_) => "COMMIT",
-            Err(e)
-                if e.code()
-                    == Some(&tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION) =>
-            {
-                "ROLLBACK"
-            }
-            Err(_) => return None,
-        }
-        .to_owned();
-    }
+    let client = &conn.client;
     let stmt = client.prepare(sql).await.ok()?;
     // Only the last column of each name survives in the JavaScript object.
     let mut columns = HashMap::new();
@@ -322,7 +309,11 @@ async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
         }
         let mut obj = serde_json::Map::new();
         for &(name, i, decode) in &fields {
-            obj.insert(name.to_owned(), decode(&row, i)?);
+            let Some(value) = decode(&row, i) else {
+                // The server may already have applied a write with RETURNING.
+                return Some(json!({"decodeFailed":true}));
+            };
+            obj.insert(name.to_owned(), value);
         }
         if (!rows.is_empty() && std::io::Write::write_all(&mut budget, b",").is_err())
             || serde_json::to_writer(&mut budget, &obj).is_err()
@@ -330,6 +321,16 @@ async fn query(client: &Client, sql: &str, params: &[Value]) -> Option<Value> {
             return Some(json!({"limit":true}));
         }
         rows.push(obj);
+    }
+    // RowStream drops the command tag. Read the actual server response
+    // observed by the connection, without issuing a probe inside the transaction.
+    if matches!(command.as_str(), "COMMIT" | "END") {
+        command = if conn.rolled_back.load(Ordering::Acquire) {
+            "ROLLBACK"
+        } else {
+            "COMMIT"
+        }
+        .to_owned();
     }
     Some(
         json!({"command":command,"rowCount":stream.rows_affected(),"rows":rows,"dates":dates,"floats":floats}),
@@ -375,6 +376,42 @@ mod tests {
         }
         assert!(local_config("host=127.0.0.1 hostaddr=203.0.113.1").is_none());
         assert!(local_config("host=127.0.0.1,example.com").is_none());
+    }
+    #[tokio::test]
+    #[ignore = "requires RUSTJX_TEST_DATABASE_URL pointing at disposable PostgreSQL"]
+    async fn special_timestamp_writes_and_transaction_tags() {
+        let handler = Handler::new(r#"const RustJXHandler={default:async()=>{
+            const db=RustJX.postgres();
+            const c=await db.connect();
+            await c.query("create temporary table stamps (a timestamp, b timestamptz)");
+            let special=false, warning=null;
+            try {
+                const r=await c.query("insert into stamps values ('infinity','-infinity') returning *");
+                special=r.rows[0].a===Infinity && r.rows[0].b===-Infinity;
+            } catch {}
+            try {
+                await c.query("insert into stamps values ('290000-01-01', null) returning *");
+            } catch(e) { warning=e.code ?? null; }
+            const n=(await c.query("select count(*) n from stamps")).rows[0].n;
+            await c.query("begin isolation level serializable");
+            const ended=(await c.query("end")).command;
+            await c.query("begin");
+            try { await c.query("select 1/0"); } catch {}
+            const aborted=(await c.query("commit")).command;
+            await c.release();
+            return Response.json({special,warning,n,ended,aborted});
+        }}"#, json!({})).unwrap().postgres(&std::env::var("RUSTJX_TEST_DATABASE_URL").unwrap()).unwrap();
+        let out = handler
+            .run(json!({"url":"https://example.test/"}))
+            .await
+            .unwrap();
+        let bytes: Vec<u8> = serde_json::from_value(out["body"].clone()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+            json!({
+                "special":true, "warning":"RUSTJX_RESULT_DECODE", "n":"2", "ended":"COMMIT", "aborted":"ROLLBACK"
+            })
+        );
     }
     #[tokio::test]
     #[ignore = "requires RUSTJX_TEST_DATABASE_URL pointing at disposable PostgreSQL"]

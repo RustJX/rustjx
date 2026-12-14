@@ -1,5 +1,5 @@
 //! Bound individual PostgreSQL messages before the driver buffers a full row.
-//! Only the length prefix is inspected. No TLS negotiation on this local adapter.
+//! Track the ROLLBACK completion tag that the driver discards. No TLS on this adapter.
 use super::{BODY_LIMIT, Connection};
 use std::{
     io,
@@ -24,6 +24,8 @@ struct Frames {
     header: [u8; 5],
     used: usize,
     remaining: usize,
+    rollback_candidate: bool,
+    rolled_back: Arc<AtomicBool>,
 }
 
 impl Frames {
@@ -31,7 +33,16 @@ impl Frames {
         while !chunk.is_empty() {
             if self.remaining > 0 {
                 let n = chunk.len().min(self.remaining);
+                if self.rollback_candidate {
+                    let tag = b"ROLLBACK\0";
+                    let start = tag.len() - self.remaining;
+                    self.rollback_candidate = chunk[..n] == tag[start..start + n];
+                }
                 self.remaining -= n;
+                if self.remaining == 0 && self.header[0] == b'C' {
+                    self.rolled_back
+                        .store(self.rollback_candidate, Ordering::Release);
+                }
                 chunk = &chunk[n..];
                 continue;
             }
@@ -46,6 +57,8 @@ impl Frames {
                     return false;
                 }
                 self.remaining = len - 4;
+                self.rollback_candidate =
+                    self.header[0] == b'C' && self.remaining == b"ROLLBACK\0".len();
                 self.used = 0;
             }
         }
@@ -96,15 +109,18 @@ async fn start<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     config: &Config,
 ) -> Option<Connection> {
     let overflow = Arc::new(AtomicBool::new(false));
+    let frames = Frames::default();
+    let rolled_back = frames.rolled_back.clone();
     let limited = Limited {
         socket,
-        frames: Frames::default(),
+        frames,
         overflow: overflow.clone(),
     };
     let (client, driver) = config.connect_raw(limited, NoTls).await.ok()?;
     let conn = Connection {
         client,
         overflow,
+        rolled_back,
         driver: tokio::spawn(async move {
             let _ = driver.await;
         }),
@@ -179,6 +195,19 @@ pub(super) async fn connect(config: &Config) -> Option<Connection> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn command_tag_survives_fragmented_reads_and_resets_on_commit() {
+        let mut frames = Frames::default();
+        for byte in b"C\0\0\0\rROLLBACK\0Z\0\0\0\x05I" {
+            assert!(frames.accept(&[*byte]));
+        }
+        assert!(frames.rolled_back.load(Ordering::Acquire));
+        assert!(frames.accept(b"C\0\0\0\x0bCOMMIT\0"));
+        assert!(!frames.rolled_back.load(Ordering::Acquire));
+        assert!(frames.accept(b"D\0\0\0\rROLLBACK\0"));
+        assert!(!frames.rolled_back.load(Ordering::Acquire));
+    }
+
     #[test]
     fn checks_split_headers_before_payload_arrives() {
         for split in 0..=5 {

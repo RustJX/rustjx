@@ -29,6 +29,11 @@
             return {value, specialNumber};
           });
           const result = await __dispatch("pg.query", {id,sql,params:values});
+          if (result.decodeFailed) {
+            const error = new Error("Cannot decode PostgreSQL result. The statement may already have taken effect.");
+            error.code = "RUSTJX_RESULT_DECODE";
+            throw error;
+          }
           if (result.limit) {
             const error = new Error("PostgreSQL result limit exceeded. The statement may already have taken effect.");
             error.code = "RUSTJX_RESULT_LIMIT";
@@ -40,7 +45,8 @@
               if (typeof row[name] === "string") row[name] = Number(row[name]);
             }
             for (const name of result.dates) {
-              if (row[name] != null) row[name] = new Date(row[name]);
+              const value = row[name];
+              if (value != null) row[name] = typeof value === "number" ? new Date(value) : Number(value);
             }
           }
           delete result.floats;
