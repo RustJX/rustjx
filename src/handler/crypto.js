@@ -1,7 +1,8 @@
 (() => {
   const convert = globalThis.__rjxConvert;
-  function apply(op, args) {
-    const out = convert("crypto", JSON.stringify({op,...args}));
+  function apply(op, args, key) {
+    // The host receives the opaque key separately from the serializable data.
+    const out = convert("crypto", JSON.stringify(args), op, key);
     if (out === undefined) throw new TypeError("Crypto operation failed");
     const result = JSON.parse(out);
     return typeof result === "boolean" ? result : Uint8Array.from(result).buffer;
@@ -17,35 +18,34 @@
   const typedBytes = accessors(typedArray);
   const dataBytes = accessors(DataView.prototype);
   const bufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, "byteLength").get;
-  function bytes(x) {
-    if (ArrayBuffer.isView(x)) return [...(typedKind.call(x) === undefined ? dataBytes(x) : typedBytes(x))];
+  function byteView(x) {
+    if (ArrayBuffer.isView(x)) return typedKind.call(x) === undefined ? dataBytes(x) : typedBytes(x);
     // Validate the internal slot before Uint8Array can treat x as array-like.
     bufferLength.call(x);
-    return [...new Uint8Array(x)];
+    return new Uint8Array(x);
   }
+  const bytes = x => [...byteView(x)];
   const name = alg => String(alg?.name ?? alg).toUpperCase();
-  const keys = new WeakMap();
   class CryptoKey {
     constructor() { throw new TypeError("Illegal constructor"); }
     get [Symbol.toStringTag]() { return "CryptoKey"; }
   }
   function operation(op, alg, key, data, signature) {
-    const raw = keys.get(key);
-    if (!raw || !key.usages.includes(op) || name(alg) !== key.algorithm.name)
+    if (!(key instanceof CryptoKey) || !key.usages.includes(op) || name(alg) !== key.algorithm.name)
       throw new TypeError("Invalid key or usage");
     if (key.algorithm.name === "HMAC") {
-      return apply(op, {key:raw, hash:key.algorithm.hash.name, data:bytes(data),
-        signature:op === "verify" ? bytes(signature) : undefined});
+      return apply(op, {hash:key.algorithm.hash.name, data:bytes(data),
+        signature:op === "verify" ? bytes(signature) : undefined}, key);
     }
     const {tagLength = 128} = alg;
     if (tagLength !== 128) throw new TypeError("Expected 128-bit tag");
-    return apply(op, {key:raw, data:bytes(data), iv:bytes(alg.iv),
-      aad:alg.additionalData === undefined ? [] : bytes(alg.additionalData)});
+    return apply(op, {data:bytes(data), iv:bytes(alg.iv),
+      aad:alg.additionalData === undefined ? [] : bytes(alg.additionalData)}, key);
   }
   const subtle = {
     async digest(alg, data) { return apply("digest", {hash:name(alg),data:bytes(data)}); },
     async importKey(format, data, alg, extractable, usages) {
-      const raw = bytes(data);
+      const raw = byteView(data);
       const algorithm = {name:name(alg), length:raw.length * 8};
       let allowed;
       if (algorithm.name === "HMAC") {
@@ -61,11 +61,12 @@
       const use = Array.from(usages);
       if (format !== "raw" || extractable || !use.length || use.some(u => !allowed.includes(u)))
         throw new TypeError("Expected raw, non-extractable secret key");
-      const key = Object.freeze(Object.assign(Object.create(CryptoKey.prototype), {
+      const key = convert("importKey", raw, algorithm.hash?.name ?? algorithm.name, use.join(","));
+      if (!key) throw new TypeError("Invalid key");
+      Object.setPrototypeOf(key, CryptoKey.prototype);
+      return Object.freeze(Object.assign(key, {
         type:"secret", extractable:false, algorithm:Object.freeze(algorithm), usages:Object.freeze(use)
       }));
-      keys.set(key,raw);
-      return key;
     },
     async sign(alg,key,data) { return operation("sign",alg,key,data); },
     async verify(alg,key,sig,data) { return operation("verify",alg,key,data,sig); },

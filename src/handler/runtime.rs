@@ -2,7 +2,11 @@ use super::{eval, install_web};
 use futures_util::{StreamExt, future::abortable, stream::FuturesUnordered};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 use tokio::{
     sync::Semaphore,
     time::{Instant, timeout_at},
@@ -11,6 +15,22 @@ use url::Url;
 
 pub(super) const BODY_LIMIT: usize = 1024 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
+
+// Blocking workers outlive their caller's runtime during shutdown. Share a
+// single independent timer thread so a dropped caller cannot disarm V8.
+fn watchdog_runtime() -> Result<&'static tokio::runtime::Runtime> {
+    static TIMER: OnceLock<std::io::Result<tokio::runtime::Runtime>> = OnceLock::new();
+    TIMER
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("rustjx-deadlines")
+                .enable_time()
+                .build()
+        })
+        .as_ref()
+        .map_err(|_| "handler watchdog unavailable")
+}
 
 /// A trusted IIFE with a default export. Clones share a concurrency limit.
 /// Use a single instance per route. Never load tenant bundles here.
@@ -225,7 +245,7 @@ impl Handler {
                 return Err("handler deadline");
             }
             let handle = isolate.thread_safe_handle();
-            let watchdog = tokio::spawn(async move {
+            let watchdog = watchdog_runtime()?.spawn(async move {
                 tokio::time::sleep_until(deadline).await;
                 handle.terminate_execution();
             });
@@ -432,6 +452,60 @@ mod tests {
         let bytes = b"\xa0\xe9\xff";
         assert_eq!(header_bytes(&header_string(bytes)).unwrap(), bytes);
         assert!(header_bytes("世界").is_none());
+    }
+
+    #[test]
+    fn shutdown_preserves_the_isolate_deadline() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = std::time::Instant::now();
+        rt.block_on(async {
+            // Bounded even if termination regresses. Drop the caller while
+            // the synchronous bundle is still executing on the blocking pool.
+            let h = Handler::new(
+                "const end=Date.now()+4000; while(Date.now()<end) {}",
+                json!({}),
+            )
+            .unwrap();
+            let permit = h.slots.clone().try_acquire_owned().unwrap();
+            let deadline = Instant::now() + Duration::from_millis(600);
+            let result = tokio::time::timeout(
+                Duration::from_millis(200),
+                h.run_until(json!({}), permit, deadline),
+            )
+            .await;
+            assert!(result.is_err());
+        });
+        drop(rt);
+        assert!(start.elapsed() < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn request_signal_override_and_blob_types() {
+        let h = Handler::new(
+            r#"const RustJXHandler={default:async r=>{
+            const controller = new AbortController();
+            controller.abort("old");
+            const src = new Request(r.url,{signal:controller.signal});
+            if (!new Request(src).signal.aborted || new Request(src,{signal:null}).signal.aborted)
+                throw Error("signal");
+            try { await fetch(src, {signal:null}); }
+            catch (e) { if (e === "old") throw e; }
+            for (const type of ["text/é", "text/\n", "text/\x7f"]) {
+                const b = new Blob(["abc"], {type});
+                const req = new Request(r.url,{method:"POST",body:b});
+                if (b.type !== "" || req.headers.has("content-type") ||
+                    await new Response(b).text() !== "abc") throw Error("blob");
+            }
+            return new Response(new Blob([], {type:"TEXT/PLAIN"}).type);
+        }}"#,
+            json!({}),
+        )
+        .unwrap();
+        let out = h.run(json!({"url":"https://example.test/"})).await.unwrap();
+        assert_eq!(out["body"], json!(b"text/plain"));
     }
 
     #[test]
