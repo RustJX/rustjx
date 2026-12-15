@@ -197,3 +197,44 @@ async fn mixed_workers_can_start_while_a_snapshot_worker_serves_requests() {
         );
     }
 }
+
+#[tokio::test]
+async fn v8_disposes_each_render_context_even_on_error() {
+    // V8 flags are process-wide. Trace disposal in a fresh process so the
+    // test does not depend on GC timing or other tests initializing V8.
+    const CHILD: &str = "RUSTJX_TEST_TRACE_DISPOSAL";
+    if std::env::var_os(CHILD).is_some() {
+        v8::V8::set_flags_from_string("--trace-context-disposal");
+        for app in [app(BUNDLE), app(BUNDLE).with_v8_workers(1).unwrap()] {
+            let pages = router(app);
+            assert_eq!(get(&pages, "/ok", "text/html").await.0, StatusCode::OK);
+            assert_eq!(
+                get(&pages, "/throw", "text/html").await.0,
+                StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+        return;
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "v8_disposes_each_render_context_even_on_error",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let trace = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{trace}");
+    assert_eq!(
+        trace
+            .matches("[context-disposal] Disposing top-level context")
+            .count(),
+        4,
+        "{trace}"
+    );
+}

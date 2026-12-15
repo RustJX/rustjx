@@ -196,6 +196,15 @@ impl Runtime {
 
     pub(crate) fn render(&mut self, props: &impl Serialize) -> Result<RenderedPage, RenderError> {
         let json = serde_json::to_string(&serde_json::to_value(props)?)?;
+        let result = self.render_in_context(json);
+        // All request handles have left scope, even when JavaScript threw.
+        // This top-level context is never reused by the next render.
+        self.isolate
+            .context_disposed_notification(v8::ContextDependants::NoDependants);
+        result
+    }
+
+    fn render_in_context(&mut self, json: String) -> Result<RenderedPage, RenderError> {
         v8::scope!(let scope, &mut self.isolate);
         let context = v8::Context::new(scope, Default::default());
         let scope = &mut v8::ContextScope::new(scope, context);
