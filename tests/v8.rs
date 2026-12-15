@@ -203,38 +203,24 @@ async fn v8_disposes_each_render_context_even_on_error() {
     // V8 flags are process-wide. Trace disposal in a fresh process so the
     // test does not depend on GC timing or other tests initializing V8.
     const CHILD: &str = "RUSTJX_TEST_TRACE_DISPOSAL";
-    if std::env::var_os(CHILD).is_some() {
+    let cases = [(true, "/ok"), (true, "/throw"), (false, "/ok"), (false, "/throw")];
+    if let Ok(case) = std::env::var(CHILD) {
         v8::V8::set_flags_from_string("--trace-context-disposal");
-        for app in [app(BUNDLE), app(BUNDLE).with_v8_workers(1).unwrap()] {
-            let pages = router(app);
-            assert_eq!(get(&pages, "/ok", "text/html").await.0, StatusCode::OK);
-            assert_eq!(
-                get(&pages, "/throw", "text/html").await.0,
-                StatusCode::INTERNAL_SERVER_ERROR
-            );
-        }
+        let (snapshot, path) = cases[case.parse::<usize>().unwrap()];
+        let app = if snapshot { app(BUNDLE) } else { app(BUNDLE).with_v8_workers(1).unwrap() };
+        let expected = if path == "/ok" { StatusCode::OK } else { StatusCode::INTERNAL_SERVER_ERROR };
+        assert_eq!(get(&router(app), path, "text/html").await.0, expected);
         return;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "v8_disposes_each_render_context_even_on_error",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    let trace = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.status.success(), "{trace}");
-    assert_eq!(
-        trace
-            .matches("[context-disposal] Disposing top-level context")
-            .count(),
-        4,
-        "{trace}"
-    );
+    for (case, (snapshot, path)) in cases.into_iter().enumerate() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "v8_disposes_each_render_context_even_on_error", "--nocapture"])
+            .env(CHILD, case.to_string())
+            .output()
+            .unwrap();
+        let trace = [&output.stdout[..], &output.stderr[..]].concat();
+        let trace = String::from_utf8_lossy(&trace);
+        let count = trace.matches("[context-disposal] Disposing top-level context").count();
+        assert!(output.status.success() && count == 1, "snapshot={snapshot} {path}: expected one disposal, got {count}\n{trace}");
+    }
 }
