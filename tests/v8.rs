@@ -203,24 +203,46 @@ async fn v8_disposes_each_render_context_even_on_error() {
     // V8 flags are process-wide. Trace disposal in a fresh process so the
     // test does not depend on GC timing or other tests initializing V8.
     const CHILD: &str = "RUSTJX_TEST_TRACE_DISPOSAL";
-    let cases = [(true, "/ok"), (true, "/throw"), (false, "/ok"), (false, "/throw")];
+    let cases = [
+        (true, "/ok"),
+        (true, "/throw"),
+        (false, "/ok"),
+        (false, "/throw"),
+    ];
     if let Ok(case) = std::env::var(CHILD) {
         v8::V8::set_flags_from_string("--trace-context-disposal");
         let (snapshot, path) = cases[case.parse::<usize>().unwrap()];
-        let app = if snapshot { app(BUNDLE) } else { app(BUNDLE).with_v8_workers(1).unwrap() };
-        let expected = if path == "/ok" { StatusCode::OK } else { StatusCode::INTERNAL_SERVER_ERROR };
+        let app = if snapshot {
+            app(BUNDLE)
+        } else {
+            app(BUNDLE).with_v8_workers(1).unwrap()
+        };
+        let expected = if path == "/ok" {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
         assert_eq!(get(&router(app), path, "text/html").await.0, expected);
         return;
     }
     for (case, (snapshot, path)) in cases.into_iter().enumerate() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "v8_disposes_each_render_context_even_on_error", "--nocapture"])
+            .args([
+                "--exact",
+                "v8_disposes_each_render_context_even_on_error",
+                "--nocapture",
+            ])
             .env(CHILD, case.to_string())
             .output()
             .unwrap();
         let trace = [&output.stdout[..], &output.stderr[..]].concat();
         let trace = String::from_utf8_lossy(&trace);
-        let count = trace.matches("[context-disposal] Disposing top-level context").count();
-        assert!(output.status.success() && count == 1, "snapshot={snapshot} {path}: expected one disposal, got {count}\n{trace}");
+        let count = trace
+            .matches("[context-disposal] Disposing top-level context")
+            .count();
+        assert!(
+            output.status.success() && count == 1,
+            "snapshot={snapshot} {path}: expected one disposal, got {count}\n{trace}"
+        );
     }
 }
