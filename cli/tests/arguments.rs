@@ -56,6 +56,46 @@ fn bundle_typescript_server_entry() {
 }
 
 #[test]
+fn server_bundle_missing_entry_names_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-rustjx"))
+        .current_dir(dir.path())
+        .args([
+            "rustjx",
+            "server-bundle",
+            "handlers/missing-handler.ts",
+            "server.js",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("handlers/missing-handler.ts"),
+        "unexpected error: {stderr}"
+    );
+    assert!(!dir.path().join("server.js").exists());
+}
+
+#[test]
+fn server_bundle_directory_entry_names_input_and_requires_file() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("handlers")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_cargo-rustjx"))
+        .current_dir(dir.path())
+        .args(["rustjx", "server-bundle", "handlers", "server.js"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("handlers"), "unexpected error: {stderr}");
+    assert!(stderr.contains("file"), "unexpected error: {stderr}");
+    assert!(!dir.path().join("server.js").exists());
+}
+
+#[test]
 fn runtime_selection_is_per_entry() {
     let dir = tempfile::tempdir().unwrap();
     let bundle = |source: &str, mode: &str| {
