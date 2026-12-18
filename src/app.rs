@@ -598,6 +598,7 @@ pub struct Page {
     locale: String,
     mount: String,
     session_independent: bool,
+    server_only: bool,
     permit: OwnedSemaphorePermit,
     cache_control: HeaderValue,
     stamp: PageStamp,
@@ -625,6 +626,7 @@ impl FromRequestParts<Site> for Page {
                 .clone(),
             mount: crate::mount_path(parts.extensions.get(), &parts.uri).to_owned(),
             session_independent: false,
+            server_only: false,
             permit,
             cache_control: HeaderValue::from_static("private"),
             stamp: site.0.revalidator.stamp(parts.uri.path(), route),
@@ -690,6 +692,16 @@ impl Page {
         self
     }
 
+    /// Serve this response as a finished document: the HTML keeps its head and
+    /// stylesheet but has no hydration script, props JSON or revalidation
+    /// subscription. A client navigation request gets an empty 204 without the
+    /// page media type, so the router falls back to loading the document.
+    /// `not_found()` keeps its 404 status and `noindex` when it opts in.
+    pub fn server_only(mut self) -> Self {
+        self.server_only = true;
+        self
+    }
+
     /// HTTP policy for the HTML and navigation representations of this page.
     pub fn cache_control(mut self, value: HeaderValue) -> Self {
         self.cache_control = value;
@@ -729,6 +741,17 @@ impl Page {
         metadata: Metadata,
         status: StatusCode,
     ) -> Response {
+        if self.server_only && self.wants_data {
+            // No page data exists for the client router, so render nothing.
+            return (
+                StatusCode::NO_CONTENT,
+                [
+                    (header::VARY, HeaderValue::from_static("Accept")),
+                    (header::CACHE_CONTROL, self.cache_control),
+                ],
+            )
+                .into_response();
+        }
         let settings = &self.site.0;
         let mut resolved = settings.metadata.get("/").cloned().unwrap_or_default();
         let mut prefix = String::new();
@@ -816,10 +839,22 @@ impl Page {
                     };
                     let script = &site.0.client_assets.script;
                     let stylesheet = &site.0.client_assets.stylesheet;
-                    result.map(|page| (status, Html(format!(
-                        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="generator" content="RustJX">{head}<link rel="stylesheet" href="{mount}{stylesheet}"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="{mount}{script}"></script></body></html>"#,
-                        page.html, page.props_json
-                    ))).into_response()).map_err(server_error)
+                    result.map(|page| {
+                        // The props and the client script that hydrates them;
+                        // without the script there is no revalidation stream either.
+                        let bootstrap = if self.server_only {
+                            String::new()
+                        } else {
+                            format!(
+                                r#"<script type="application/json" id="props">{}</script><script defer src="{mount}{script}"></script>"#,
+                                page.props_json
+                            )
+                        };
+                        (status, Html(format!(
+                            r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="generator" content="RustJX">{head}<link rel="stylesheet" href="{mount}{stylesheet}"></head><body><div id="root">{}</div>{bootstrap}</body></html>"#,
+                            page.html
+                        ))).into_response()
+                    }).map_err(server_error)
                 }
             };
             let response = match result {
@@ -945,6 +980,7 @@ mod tests {
             locale: site.0.lang.clone(),
             mount: String::new(),
             session_independent: false,
+            server_only: false,
             permit: site.0.render_slots.clone().try_acquire_owned().unwrap(),
             cache_control: HeaderValue::from_static("private"),
             stamp: site.0.revalidator.stamp("/", "/"),

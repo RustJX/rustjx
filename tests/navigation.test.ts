@@ -50,8 +50,10 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
       return new Promise((resolve, reject) => {
         const version = requests.length + 1;
         requests.push({ href, init, reject: () => reject(new TypeError("fetch failed")), finish(ttl = 300, policy = "", status = 200, headers = {}, epoch = "replicaA", revision = "0", independent = true, buildId = "release-a", lang = "en") {
-          resolve({ ok: status === 200, status, url: href,
-            headers: new Headers({ "Content-Type": "application/vnd.rustjx.page+json", "Cache-Control": policy, ...headers }),
+          // A header passed as "" is left out, as on an empty 204.
+          const fields = Object.entries({ "Content-Type": "application/vnd.rustjx.page+json", "Cache-Control": policy, ...headers }).filter(([, value]) => value !== "");
+          resolve({ ok: status >= 200 && status < 300, status, url: href,
+            headers: new Headers(fields),
             json: async () => ({ lang, buildId, sessionIndependent: independent, view: "post", props: { version, text: "<<example" }, head: "", cacheSeconds: ttl, revalidation: { cursor: epoch + "-" + revision, keys: [] } }),
           });
         } });
@@ -452,6 +454,38 @@ test("a failed fragment click during Back reloads the selected entry", async () 
   await settle();
   expect(tab.fallbacks).toEqual([["reload", "https://example.test/back#target"]]);
   expect(tab.pushes).toEqual([]);
+});
+
+// A server-only page answers navigation with an empty 204 and no page media type.
+const serverOnly = { "Content-Type": "", "Vary": "Accept" };
+
+test("clicking a server-only page falls back to a full page load", async () => {
+  const tab = browser();
+  tab.click("/static");
+  expect(tab.prevented).toEqual(["/static"]);
+  tab.requests[0].finish(0, "", 204, serverOnly);
+  await settle();
+  expect(tab.renders).toEqual([]);
+  expect(tab.pushes).toEqual([]);
+  expect(tab.fallbacks).toEqual([["assign", "https://example.test/static"]]);
+});
+
+test("hovering a server-only page prefetches without navigating", async () => {
+  const tab = browser();
+  tab.hover("/static");
+  expect(tab.requests.length).toBe(1);
+  tab.requests[0].finish(0, "", 204, serverOnly);
+  await settle();
+  expect(tab.renders).toEqual([]);
+  expect(tab.pushes).toEqual([]);
+  expect(tab.fallbacks).toEqual([]);
+
+  // The failed prefetch is not reused: the click asks again and loads the document.
+  tab.click("/static");
+  expect(tab.requests.length).toBe(2);
+  tab.requests[1].finish(0, "", 204, serverOnly);
+  await settle();
+  expect(tab.fallbacks).toEqual([["assign", "https://example.test/static"]]);
 });
 
 test("navigation accepts a mixed-case page media type with parameters", async () => {
