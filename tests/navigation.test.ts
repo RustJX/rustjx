@@ -6,6 +6,7 @@ import { forgetPage } from "../react/page-cache";
 import { mockGlobal } from "./browser-globals";
 
 const restoreGlobals: (() => void)[] = [];
+type AnchorOptions = { target?: string; download?: boolean; rel?: string };
 
 // The transport, clock and events are controlled separately so a click can
 // adopt a read before its headers arrive.
@@ -70,13 +71,14 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
     page => renders.push(page.props));
   const ready = () => streams.at(-1)!.onmessage!({ data: "ready", lastEventId: "replicaA-1" });
   if (initialLifetime) ready();
-  function link(type: string, path: string, event: Record<string, unknown> = {}) {
-    const anchor = { href: new URL(path, location).href, hasAttribute: (a: string) => a === "data-rustjx-prefetch",
-      relList: { contains: () => false } };
+  function link(type: string, path: string, event: Record<string, unknown> = {}, options: AnchorOptions = {}) {
+    const anchor = { href: new URL(path, location).href, target: options.target ?? "",
+      hasAttribute: (a: string) => a === "data-rustjx-prefetch" || (a === "download" && !!options.download),
+      relList: { contains: (rel: string) => rel === options.rel } };
     listeners.get(type)!({ button: 0, ...event, preventDefault() { prevented.push(path); }, target: { closest: () => anchor } });
   }
   return { window, link, requests, renders, fallbacks, pushes, prevented, props, streams, location, listeners, timers, ready,
-    hover: (path: string) => link("mouseover", path), click: (path: string, event?: Record<string, unknown>) => link("click", path, event),
+    hover: (path: string) => link("mouseover", path), click: (path: string, event?: Record<string, unknown>, options?: AnchorOptions) => link("click", path, event, options),
     clear: (path: string) => globalThis.window.RustJX!.clearPageCache(path) };
 }
 const settle = () => Bun.sleep(0);
@@ -99,6 +101,25 @@ test("modified and middle clicks keep native browser behavior", async () => {
   expect(tab.requests.length).toBe(1);
   expect(tab.prevented).toEqual(["/post"]);
 });
+
+for (const [attribute, options] of [
+  ["target=_blank", { target: "_blank" }],
+  ["download", { download: true }],
+  ["rel=external", { rel: "external" }],
+] as const) {
+  test(`links with ${attribute} keep native browser behavior`, async () => {
+    const tab = browser();
+    tab.click("/post", {}, options);
+    await settle();
+    expect(tab.prevented).toEqual([]);
+    expect(tab.requests).toEqual([]);
+    expect(tab.pushes).toEqual([]);
+
+    tab.click("/post");
+    expect(tab.prevented).toEqual(["/post"]);
+    expect(tab.requests.length).toBe(1);
+  });
+}
 
 for (const [ttl, policy] of [[0, ""], [300, "no-store"], [300, 'no-cache="Set-Cookie"']] as const) {
   test(`an adopted prefetch respects lifetime ${ttl} and policy '${policy}'`, async () => {
