@@ -134,3 +134,26 @@ fn runtime_selection_is_per_entry() {
     );
     assert!(bundle("import 'nonexistent-test-only-module'", "--runtime=auto").is_err());
 }
+
+#[test]
+fn server_bundle_errors_name_the_input_path() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("handler-dir")).unwrap();
+    for (input, expected) in [
+        ("missing-handler.ts", "missing-handler.ts:"),
+        ("handler-dir", "handler-dir: expected a file"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-rustjx"))
+            .current_dir(dir.path())
+            .args(["server-bundle", input, "server.js"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{input}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(expected), "unexpected error: {stderr}");
+        assert!(
+            !dir.path().join("server.js").exists(),
+            "output created for {input}"
+        );
+    }
+}

@@ -23,8 +23,8 @@ fn runtime(name: &str) -> Result<Runtime> {
     }
 }
 
-fn declared(source: &Path) -> Result<Runtime> {
-    let text = fs::read_to_string(source)?;
+fn declared(source: &Path, input: &str) -> Result<Runtime> {
+    let text = fs::read_to_string(source).map_err(|e| error(format!("{input}: {e}")))?;
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, &text, SourceType::from_path(source)?).parse();
     if let Some(first) = parsed.diagnostics.first() {
@@ -134,7 +134,14 @@ fn needs_node(meta: &Path) -> Result<bool> {
 }
 
 pub(super) fn build(input: &str, output: &str, mode: &str) -> Result<()> {
-    let source = Path::new(input).canonicalize()?;
+    let source = Path::new(input)
+        .canonicalize()
+        .map_err(|e| error(format!("{input}: {e}")))?;
+    if source.is_dir() {
+        return Err(error(format!(
+            "{input}: expected a file, but found a directory"
+        )));
+    }
     let output = Path::new(output);
     if !source.is_file()
         || output.extension().and_then(|s| s.to_str()) != Some("js")
@@ -142,7 +149,7 @@ pub(super) fn build(input: &str, output: &str, mode: &str) -> Result<()> {
     {
         return Err(error("expected an entry file and a separate .js output"));
     }
-    let declared = declared(&source)?;
+    let declared = declared(&source, input)?;
     let selected = match (runtime(mode)?, declared) {
         (Runtime::Auto, r) | (r, Runtime::Auto) => r,
         (a, b) if a == b => a,
