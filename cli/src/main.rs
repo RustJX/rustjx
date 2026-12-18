@@ -191,7 +191,7 @@ fn create(name: &str) -> Result<()> {
         .open(target.join("Cargo.toml"))?;
     writeln!(
         manifest,
-        "\n[dependencies.rustjx]\nversion = \"=0.3.1-rc.1\""
+        "\n[dependencies.rustjx]\nversion = \"=0.3.1-rc.2\""
     )?;
     fs::create_dir(target.join("app"))?;
     for (path, contents) in [
