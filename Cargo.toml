@@ -1,6 +1,6 @@
 [package]
 name = "rustjx"
-version = "0.3.1-rc.2"
+version = "0.3.1"
 edition = "2024"
 description = "Render React applications on a native Rust server with routing, metadata, and client navigation."
 license = "MIT"
