@@ -347,6 +347,7 @@ async fn server_only_pages_skip_hydration_and_page_data() {
         assert_eq!(res.status(), StatusCode::NO_CONTENT, "{path}");
         assert!(res.headers().get(header::CONTENT_TYPE).is_none(), "{path}");
         assert_eq!(res.headers()[header::VARY], "Accept", "{path}");
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "private", "{path}");
         assert_eq!(text(res).await, "", "{path}");
     }
 }
