@@ -29,6 +29,7 @@ Open [localhost:3000](http://localhost:3000). To change the home page, edit `app
 ## Guides
 
 - [Static HTML generation](docs/static-html.md) — Generate HTML at build time and serve it from your executable.
+- [Configuration reference](docs/configuration.md): Look up every `.rustjx.config` setting, its type and its default.
 - [Server-side rendering](docs/rendering.md) — Configure V8 workers or use Boa for low-traffic apps.
 - [TypeScript API handlers](docs/handlers.md) (Experimental) — Mount trusted TypeScript endpoints and choose V8 or Node.js per route.
 

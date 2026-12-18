@@ -646,6 +646,14 @@ impl Page {
         &self.locale
     }
 
+    /// Set this page's document language, for loaders that choose it themselves,
+    /// for example from `Accept-Language` or a user setting. It replaces the route
+    /// locale in `<html lang>`, in client navigation data and in [`Page::locale`].
+    pub fn lang(mut self, tag: &str) -> Self {
+        self.locale = tag.into();
+        self
+    }
+
     /// Add a named meta tag to this page's HTML and client navigation head.
     pub fn meta_name(mut self, name: &str, content: &str) -> Self {
         self.extra_head.push_str(&format!(

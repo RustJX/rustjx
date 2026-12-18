@@ -17,6 +17,7 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
   });
   const fallbacks: string[][] = [];
   const pushes: string[] = [];
+  const prevented: string[] = [];
   const renders: unknown[] = [];
   const requests: { href: string; init: RequestInit; reject: () => void; finish: (ttl?: number, policy?: string, status?: number, headers?: Record<string, string>, epoch?: string, revision?: string, independent?: boolean, buildId?: string, lang?: string) => void }[] = [];
   const listeners = new Map<string, Function>();
@@ -69,19 +70,34 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
     page => renders.push(page.props));
   const ready = () => streams.at(-1)!.onmessage!({ data: "ready", lastEventId: "replicaA-1" });
   if (initialLifetime) ready();
-  function link(type: string, path: string) {
+  function link(type: string, path: string, event: Record<string, unknown> = {}) {
     const anchor = { href: new URL(path, location).href, hasAttribute: (a: string) => a === "data-rustjx-prefetch",
       relList: { contains: () => false } };
-    listeners.get(type)!({ button: 0, preventDefault() {}, target: { closest: () => anchor } });
+    listeners.get(type)!({ button: 0, ...event, preventDefault() { prevented.push(path); }, target: { closest: () => anchor } });
   }
-  return { window, link, requests, renders, fallbacks, pushes, props, streams, location, listeners, timers, ready,
-    hover: (path: string) => link("mouseover", path), click: (path: string) => link("click", path),
+  return { window, link, requests, renders, fallbacks, pushes, prevented, props, streams, location, listeners, timers, ready,
+    hover: (path: string) => link("mouseover", path), click: (path: string, event?: Record<string, unknown>) => link("click", path, event),
     clear: (path: string) => globalThis.window.RustJX!.clearPageCache(path) };
 }
 const settle = () => Bun.sleep(0);
 afterEach(() => {
   forgetPage();
   for (const restore of restoreGlobals.splice(0).reverse()) restore();
+});
+
+test("modified and middle clicks keep native browser behavior", async () => {
+  const tab = browser();
+  for (const event of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+    tab.click("/post", event);
+  }
+  await settle();
+  expect(tab.requests).toEqual([]);
+  expect(tab.prevented).toEqual([]);
+  expect(tab.pushes).toEqual([]);
+  expect(tab.renders).toEqual([]);
+  tab.click("/post");
+  expect(tab.requests.length).toBe(1);
+  expect(tab.prevented).toEqual(["/post"]);
 });
 
 for (const [ttl, policy] of [[0, ""], [300, "no-store"], [300, 'no-cache="Set-Cookie"']] as const) {

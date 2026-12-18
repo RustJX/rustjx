@@ -272,6 +272,48 @@ async fn file_pages_use_the_same_route_and_props_for_html_and_navigation() {
 }
 
 #[tokio::test]
+async fn loaders_set_the_document_language() {
+    use serde_json::Value;
+
+    let assets = Assets {
+        server: "globalThis.rustjxRender = p => p.view",
+        pages: &["/greeting", "/{locale}/greeting"],
+        ..OLD
+    };
+    let greeting = |page: Page| async move {
+        let page = page.lang("ru\"><script>");
+        let language = page.locale().to_owned();
+        page.render(language, Metadata::default()).await
+    };
+    let router = App::new("en", assets)
+        .page("/greeting", greeting)
+        .page("/{locale}/greeting", greeting)
+        .supported_locales(["tr"])
+        .into_router(Url::parse("https://example.test/").unwrap());
+    for url in ["/greeting", "/tr/greeting"] {
+        let html = text(fetch(&router, url, "GET").await).await;
+        assert!(
+            html.starts_with("<!doctype html><html lang=\"ru&quot;&gt;&lt;script&gt;\">"),
+            "{url}: {html}"
+        );
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(url)
+                    .header(header::ACCEPT, "application/vnd.rustjx.page+json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let page: Value = serde_json::from_str(&text(res).await).unwrap();
+        assert_eq!(page["lang"], "ru\"><script>");
+        assert_eq!(page["props"], "ru\"><script>");
+    }
+}
+
+#[tokio::test]
 async fn localized_pages_validate_before_loading_and_share_their_document_language() {
     use serde_json::Value;
     use std::sync::{

@@ -45,6 +45,8 @@ struct Node {
     dependencies: Vec<String>,
 }
 
+const BUILTIN_COMMANDS: &[&str] = &["new", "build", "check", "dev", "server-bundle", "esbuild"];
+
 const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx build\n       cargo rustjx check\n       cargo rustjx dev\n       cargo rustjx server-bundle <input.ts> <output.js> [--runtime=auto|native|nodejs]\n       cargo rustjx esbuild [args...]\n\nCommands:\n  new [project-name]   Create a new RustJX application\n  build                Build the application's client assets\n  check                Type-check the application with its tsconfig.json, emitting no JavaScript\n  dev                  Build client assets, then run the application with cargo run\n  server-bundle        Bundle a trusted TypeScript handler for V8\n  esbuild [args...]    Run the esbuild bundled with RustJX, passing it the arguments\n\ncheck runs the application's own TypeScript compiler. If it is not installed,\nadd it as a dev dependency first, for example: npm install --save-dev typescript";
 
 fn main() -> ExitCode {
@@ -80,13 +82,53 @@ fn main() -> ExitCode {
             server_bundle::build(input, output, &mode[10..])
         }
         [cmd] if cmd == "dev" => dev(),
-        _ => Err(error(format!("unrecognized arguments\n{HELP}"))),
+        _ => {
+            let mut message = format!("unrecognized arguments\n{HELP}");
+            if let Some(command) = args.first().and_then(|arg| suggest_command(arg)) {
+                message.push_str(&format!("\nDid you mean '{command}'?"));
+            }
+            Err(error(message))
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("cargo-rustjx: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn suggest_command(input: &str) -> Option<&'static str> {
+    if input.is_empty() || input.starts_with('-') || BUILTIN_COMMANDS.contains(&input) {
+        return None;
+    }
+    let mut matches = BUILTIN_COMMANDS
+        .iter()
+        .copied()
+        .filter(|command| is_single_typo(input, command));
+    let closest = matches.next()?;
+    matches.next().is_none().then_some(closest)
+}
+
+fn is_single_typo(input: &str, command: &str) -> bool {
+    let (mut input, mut command) = (input.chars(), command.chars());
+    loop {
+        match (input.next(), command.next()) {
+            (Some(a), Some(b)) if a == b => {}
+            (Some(a), Some(b)) => {
+                // At the first mismatch, try substitution, insertion, deletion or a swap.
+                let (input_tail, command_tail) = (input.as_str(), command.as_str());
+                let input_after_b = input_tail.strip_prefix(b);
+                let command_after_a = command_tail.strip_prefix(a);
+                return input_tail == command_tail
+                    || input_after_b == Some(command_tail)
+                    || command_after_a == Some(input_tail)
+                    || matches!((input_after_b, command_after_a), (Some(left), Some(right)) if left == right);
+            }
+            (Some(_), None) => return input.as_str().is_empty(),
+            (None, Some(_)) => return command.as_str().is_empty(),
+            (None, None) => return false,
         }
     }
 }

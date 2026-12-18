@@ -101,6 +101,39 @@ impl Config {
 mod tests {
     use super::*;
     #[test]
+    fn address_accepts_hostnames_and_ip_addresses() {
+        let longest_label = "a".repeat(63);
+        for (host, expected) in [
+            ("app-server", "app-server:8080"),
+            ("app.example.", "app.example.:8080"),
+            ("192.0.2.1", "192.0.2.1:8080"),
+            ("2001:db8::1", "[2001:db8::1]:8080"),
+            ("[2001:db8::1]", "[2001:db8::1]:8080"),
+            (longest_label.as_str(), &format!("{longest_label}:8080")),
+        ] {
+            let config = Config::parse(&format!("[server]\nhost = '{host}'\nport = 8080")).unwrap();
+            assert_eq!(config.address().unwrap(), expected, "host: {host}");
+        }
+    }
+
+    #[test]
+    fn address_rejects_invalid_hostnames() {
+        let too_long = "a".repeat(64);
+        for host in [
+            "",
+            ".example",
+            "app..example",
+            "-app.example",
+            "app-.example",
+            "https://app.example",
+            too_long.as_str(),
+        ] {
+            let config = Config::parse(&format!("[server]\nhost = '{host}'")).unwrap();
+            assert!(config.address().is_err(), "accepted invalid host: {host:?}");
+        }
+    }
+
+    #[test]
     fn address_and_language_tags() {
         assert!(Config::parse("").unwrap().static_html);
         assert!(!Config::parse("static_html = false").unwrap().static_html);
