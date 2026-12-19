@@ -139,11 +139,17 @@ fn package_manager(manifest: &serde_json::Value) -> Result<&'static str> {
     }
 }
 
-pub fn esbuild() -> Result<PathBuf> {
-    let packages: Packages = serde_json::from_str(include_str!("packages.json"))?;
+const ESBUILD_BINARY: &str = if cfg!(windows) {
+    "esbuild.exe"
+} else {
+    "bin/esbuild"
+};
+
+fn esbuild_cache() -> Result<(String, Package, PathBuf)> {
+    let mut packages: Packages = serde_json::from_str(include_str!("packages.json"))?;
     let platform = platform()?;
     let tool = packages
-        .get(&platform)
+        .remove(&platform)
         .ok_or_else(|| error(format!("No pinned esbuild binary for {platform}")))?;
     let cache = env::var_os("CARGO_HOME")
         .map(PathBuf::from)
@@ -152,12 +158,34 @@ pub fn esbuild() -> Result<PathBuf> {
         .join("rustjx")
         .join(format!("esbuild-{}", tool.version))
         .join(&platform);
-    install(tool, &platform, &cache)?;
-    Ok(cache.join(if cfg!(windows) {
-        "esbuild.exe"
-    } else {
-        "bin/esbuild"
-    }))
+    Ok((platform, tool, cache))
+}
+
+pub fn esbuild_cached() -> Result<bool> {
+    let (_, _, cache) = esbuild_cache()?;
+    let binary = cache.join(ESBUILD_BINARY);
+    let Ok(metadata) = binary.metadata() else {
+        return Ok(false);
+    };
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(error(
+                "Cached esbuild has no execute permission. Restore execute permissions on the cached binary.",
+            ));
+        }
+    }
+    Ok(true)
+}
+
+pub fn esbuild() -> Result<PathBuf> {
+    let (platform, tool, cache) = esbuild_cache()?;
+    install(&tool, &platform, &cache)?;
+    Ok(cache.join(ESBUILD_BINARY))
 }
 
 // Opt-in bootstrap for a flat npm v3 lock of public, script-free frontend packages.
