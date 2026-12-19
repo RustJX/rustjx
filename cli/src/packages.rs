@@ -163,7 +163,23 @@ fn esbuild_cache() -> Result<(String, Package, PathBuf)> {
 
 pub fn esbuild_cached() -> Result<bool> {
     let (_, _, cache) = esbuild_cache()?;
-    Ok(cache.join(ESBUILD_BINARY).is_file())
+    let binary = cache.join(ESBUILD_BINARY);
+    let Ok(metadata) = binary.metadata() else {
+        return Ok(false);
+    };
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Err(error(
+                "Cached esbuild has no execute permission. Restore execute permissions on the cached binary.",
+            ));
+        }
+    }
+    Ok(true)
 }
 
 pub fn esbuild() -> Result<PathBuf> {

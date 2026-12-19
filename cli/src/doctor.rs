@@ -54,14 +54,20 @@ fn dependency() -> Result<Dependency> {
         .chain(targets)
         .filter_map(|scope| scope.get("dependencies")?.as_table())
         .flatten();
-    let workspace = manifest
-        .get("workspace")
-        .and_then(|w| w.get("dependencies"));
+    let workspace = manifest.get("workspace");
     let mut needs_workspace = false;
     for (key, mut spec) in dependencies {
         if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
             // An inherited alias can refer to RustJX even if its key doesn't.
-            let Some(declaration) = workspace.and_then(|deps| deps.get(key)) else {
+            let Some(declaration) = workspace
+                .and_then(|w| w.get("dependencies"))
+                .and_then(|deps| deps.get(key))
+            else {
+                if workspace.is_some() {
+                    return Err(error(format!(
+                        "Dependency {key} inherits from this workspace, but has no entry in [workspace.dependencies] in Cargo.toml."
+                    )));
+                }
                 needs_workspace = true;
                 continue;
             };
