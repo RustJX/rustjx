@@ -14,3 +14,30 @@ test("superseded consumers finish before the shared request settles", async () =
   finish("page");
   expect(await latest).toBe("page");
 });
+
+test("aborting one active consumer leaves another waiting for the shared value", async () => {
+  let finish!: (value: string) => void;
+  const wait = shareRead(new Promise<string>(resolve => { finish = resolve; }));
+  const cancelled = new AbortController();
+  const continuing = new AbortController();
+  const reason = new Error("visit cancelled");
+  const cancelledResult = wait(cancelled.signal).catch(error => error);
+  const continuingResult = wait(continuing.signal);
+
+  cancelled.abort(reason);
+  expect(await cancelledResult).toBe(reason);
+  finish("page");
+  expect(await continuingResult).toBe("page");
+});
+
+test("both active consumers receive the original request error", async () => {
+  let fail!: (error: Error) => void;
+  const wait = shareRead(new Promise<string>((_, reject) => { fail = reject; }));
+  const first = wait(new AbortController().signal).catch(error => error);
+  const second = wait(new AbortController().signal).catch(error => error);
+  const error = new Error("request failed");
+
+  fail(error);
+  expect(await first).toBe(error);
+  expect(await second).toBe(error);
+});
