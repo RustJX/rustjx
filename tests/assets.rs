@@ -272,6 +272,129 @@ async fn file_pages_use_the_same_route_and_props_for_html_and_navigation() {
 }
 
 #[tokio::test]
+async fn server_only_pages_skip_hydration_and_page_data() {
+    let assets = Assets {
+        server: "globalThis.rustjxRender = p => p.view",
+        pages: &["/article", "/live", "/gone"],
+        ..OLD
+    };
+    let router = App::new("en", assets)
+        .page("/article", |page: Page| async move {
+            page.server_only()
+                .meta_name("description", "kept")
+                .render((), Metadata::title("Article"))
+                .await
+        })
+        .page("/live", |page: Page| async move {
+            page.render((), Metadata::default()).await
+        })
+        .page("/gone", |page: Page| async move {
+            page.server_only().not_found().await
+        })
+        .into_router(Url::parse("https://example.test/").unwrap());
+
+    let navigate = |path: &'static str| {
+        router.clone().oneshot(
+            Request::builder()
+                .uri(path)
+                .header(header::ACCEPT, "application/vnd.rustjx.page+json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+
+    let article = fetch(&router, "/article", "GET").await;
+    assert_eq!(article.status(), StatusCode::OK);
+    let html = text(article).await;
+    assert!(
+        html.contains(r#"<div id="root">/article</div></body>"#),
+        "{html}"
+    );
+    assert!(
+        html.contains(r#"name="description" content="kept""#),
+        "{html}"
+    );
+    assert!(html.contains(r#"<link rel="stylesheet""#), "{html}");
+    assert!(!html.contains(r#"id="props""#), "{html}");
+    assert!(!html.contains("<script defer"), "{html}");
+
+    let gone = fetch(&router, "/gone", "GET").await;
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    let html = text(gone).await;
+    assert!(
+        html.contains(r#"name="robots" content="noindex""#),
+        "{html}"
+    );
+    assert!(!html.contains(r#"id="props""#), "{html}");
+    assert!(!html.contains("<script defer"), "{html}");
+
+    // Pages that do not opt in still hydrate.
+    let live = text(fetch(&router, "/live", "GET").await).await;
+    assert!(
+        live.contains(r#"<script type="application/json" id="props">"#),
+        "{live}"
+    );
+    assert!(live.contains("<script defer src="), "{live}");
+    let live = navigate("/live").await.unwrap();
+    assert_eq!(live.status(), StatusCode::OK);
+    assert_eq!(
+        live.headers()[header::CONTENT_TYPE],
+        "application/vnd.rustjx.page+json"
+    );
+
+    for path in ["/article", "/gone"] {
+        let res = navigate(path).await.unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT, "{path}");
+        assert!(res.headers().get(header::CONTENT_TYPE).is_none(), "{path}");
+        assert_eq!(res.headers()[header::VARY], "Accept", "{path}");
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "private", "{path}");
+        assert_eq!(text(res).await, "", "{path}");
+    }
+}
+
+#[tokio::test]
+async fn loaders_set_the_document_language() {
+    use serde_json::Value;
+
+    let assets = Assets {
+        server: "globalThis.rustjxRender = p => p.view",
+        pages: &["/greeting", "/{locale}/greeting"],
+        ..OLD
+    };
+    let greeting = |page: Page| async move {
+        let page = page.lang("ru\"><script>");
+        let language = page.locale().to_owned();
+        page.render(language, Metadata::default()).await
+    };
+    let router = App::new("en", assets)
+        .page("/greeting", greeting)
+        .page("/{locale}/greeting", greeting)
+        .supported_locales(["tr"])
+        .into_router(Url::parse("https://example.test/").unwrap());
+    for url in ["/greeting", "/tr/greeting"] {
+        let html = text(fetch(&router, url, "GET").await).await;
+        assert!(
+            html.starts_with("<!doctype html><html lang=\"ru&quot;&gt;&lt;script&gt;\">"),
+            "{url}: {html}"
+        );
+        let res = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(url)
+                    .header(header::ACCEPT, "application/vnd.rustjx.page+json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let page: Value = serde_json::from_str(&text(res).await).unwrap();
+        assert_eq!(page["lang"], "ru\"><script>");
+        assert_eq!(page["props"], "ru\"><script>");
+    }
+}
+
+#[tokio::test]
 async fn localized_pages_validate_before_loading_and_share_their_document_language() {
     use serde_json::Value;
     use std::sync::{

@@ -598,6 +598,7 @@ pub struct Page {
     locale: String,
     mount: String,
     session_independent: bool,
+    server_only: bool,
     permit: OwnedSemaphorePermit,
     cache_control: HeaderValue,
     stamp: PageStamp,
@@ -625,6 +626,7 @@ impl FromRequestParts<Site> for Page {
                 .clone(),
             mount: crate::mount_path(parts.extensions.get(), &parts.uri).to_owned(),
             session_independent: false,
+            server_only: false,
             permit,
             cache_control: HeaderValue::from_static("private"),
             stamp: site.0.revalidator.stamp(parts.uri.path(), route),
@@ -644,6 +646,14 @@ impl Page {
     /// The language selected for this request, including the default on unprefixed pages.
     pub fn locale(&self) -> &str {
         &self.locale
+    }
+
+    /// Set this page's document language, for loaders that choose it themselves,
+    /// for example from `Accept-Language` or a user setting. It replaces the route
+    /// locale in `<html lang>`, in client navigation data and in [`Page::locale`].
+    pub fn lang(mut self, tag: &str) -> Self {
+        self.locale = tag.into();
+        self
     }
 
     /// Add a named meta tag to this page's HTML and client navigation head.
@@ -679,6 +689,16 @@ impl Page {
     /// A positive client cache lifetime can then enable reuse by URL.
     pub fn session_independent(mut self) -> Self {
         self.session_independent = true;
+        self
+    }
+
+    /// Serve this response as a finished document: the HTML keeps its head and
+    /// stylesheet but has no hydration script, props JSON or revalidation
+    /// subscription. A client navigation request gets an empty 204 without the
+    /// page media type, so the router falls back to loading the document.
+    /// `not_found()` keeps its 404 status and `noindex` when it opts in.
+    pub fn server_only(mut self) -> Self {
+        self.server_only = true;
         self
     }
 
@@ -721,6 +741,17 @@ impl Page {
         metadata: Metadata,
         status: StatusCode,
     ) -> Response {
+        if self.server_only && self.wants_data {
+            // No page data exists for the client router, so render nothing.
+            return (
+                StatusCode::NO_CONTENT,
+                [
+                    (header::VARY, HeaderValue::from_static("Accept")),
+                    (header::CACHE_CONTROL, self.cache_control),
+                ],
+            )
+                .into_response();
+        }
         let settings = &self.site.0;
         let mut resolved = settings.metadata.get("/").cloned().unwrap_or_default();
         let mut prefix = String::new();
@@ -808,10 +839,22 @@ impl Page {
                     };
                     let script = &site.0.client_assets.script;
                     let stylesheet = &site.0.client_assets.stylesheet;
-                    result.map(|page| (status, Html(format!(
-                        r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="generator" content="RustJX">{head}<link rel="stylesheet" href="{mount}{stylesheet}"></head><body><div id="root">{}</div><script type="application/json" id="props">{}</script><script defer src="{mount}{script}"></script></body></html>"#,
-                        page.html, page.props_json
-                    ))).into_response()).map_err(server_error)
+                    result.map(|page| {
+                        // The props and the client script that hydrates them;
+                        // without the script there is no revalidation stream either.
+                        let bootstrap = if self.server_only {
+                            String::new()
+                        } else {
+                            format!(
+                                r#"<script type="application/json" id="props">{}</script><script defer src="{mount}{script}"></script>"#,
+                                page.props_json
+                            )
+                        };
+                        (status, Html(format!(
+                            r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="generator" content="RustJX">{head}<link rel="stylesheet" href="{mount}{stylesheet}"></head><body><div id="root">{}</div>{bootstrap}</body></html>"#,
+                            page.html
+                        ))).into_response()
+                    }).map_err(server_error)
                 }
             };
             let response = match result {
@@ -937,6 +980,7 @@ mod tests {
             locale: site.0.lang.clone(),
             mount: String::new(),
             session_independent: false,
+            server_only: false,
             permit: site.0.render_slots.clone().try_acquire_owned().unwrap(),
             cache_control: HeaderValue::from_static("private"),
             stamp: site.0.revalidator.stamp("/", "/"),

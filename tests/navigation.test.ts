@@ -6,6 +6,7 @@ import { forgetPage } from "../react/page-cache";
 import { mockGlobal } from "./browser-globals";
 
 const restoreGlobals: (() => void)[] = [];
+type AnchorOptions = { target?: string; download?: boolean; rel?: string };
 
 // The transport, clock and events are controlled separately so a click can
 // adopt a read before its headers arrive.
@@ -17,6 +18,7 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
   });
   const fallbacks: string[][] = [];
   const pushes: string[] = [];
+  const prevented: string[] = [];
   const renders: unknown[] = [];
   const requests: { href: string; init: RequestInit; reject: () => void; finish: (ttl?: number, policy?: string, status?: number, headers?: Record<string, string>, epoch?: string, revision?: string, independent?: boolean, buildId?: string, lang?: string) => void }[] = [];
   const listeners = new Map<string, Function>();
@@ -48,8 +50,10 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
       return new Promise((resolve, reject) => {
         const version = requests.length + 1;
         requests.push({ href, init, reject: () => reject(new TypeError("fetch failed")), finish(ttl = 300, policy = "", status = 200, headers = {}, epoch = "replicaA", revision = "0", independent = true, buildId = "release-a", lang = "en") {
-          resolve({ ok: status === 200, status, url: href,
-            headers: new Headers({ "Content-Type": "application/vnd.rustjx.page+json", "Cache-Control": policy, ...headers }),
+          // A header passed as "" is left out, as on an empty 204.
+          const fields = Object.entries({ "Content-Type": "application/vnd.rustjx.page+json", "Cache-Control": policy, ...headers }).filter(([, value]) => value !== "");
+          resolve({ ok: status >= 200 && status < 300, status, url: href,
+            headers: new Headers(fields),
             json: async () => ({ lang, buildId, sessionIndependent: independent, view: "post", props: { version, text: "<<example" }, head: "", cacheSeconds: ttl, revalidation: { cursor: epoch + "-" + revision, keys: [] } }),
           });
         } });
@@ -69,13 +73,14 @@ function browser(initialLifetime = 300, initialState: unknown = null, withNaviga
     page => renders.push(page.props));
   const ready = () => streams.at(-1)!.onmessage!({ data: "ready", lastEventId: "replicaA-1" });
   if (initialLifetime) ready();
-  function link(type: string, path: string) {
-    const anchor = { href: new URL(path, location).href, hasAttribute: (a: string) => a === "data-rustjx-prefetch",
-      relList: { contains: () => false } };
-    listeners.get(type)!({ button: 0, preventDefault() {}, target: { closest: () => anchor } });
+  function link(type: string, path: string, event: Record<string, unknown> = {}, options: AnchorOptions = {}) {
+    const anchor = { href: new URL(path, location).href, target: options.target ?? "",
+      hasAttribute: (a: string) => a === "data-rustjx-prefetch" || (a === "download" && !!options.download),
+      relList: { contains: (rel: string) => rel === options.rel } };
+    listeners.get(type)!({ button: 0, ...event, preventDefault() { prevented.push(path); }, target: { closest: () => anchor } });
   }
-  return { window, link, requests, renders, fallbacks, pushes, props, streams, location, listeners, timers, ready,
-    hover: (path: string) => link("mouseover", path), click: (path: string) => link("click", path),
+  return { window, link, requests, renders, fallbacks, pushes, prevented, props, streams, location, listeners, timers, ready,
+    hover: (path: string) => link("mouseover", path), click: (path: string, event?: Record<string, unknown>, options?: AnchorOptions) => link("click", path, event, options),
     clear: (path: string) => globalThis.window.RustJX!.clearPageCache(path) };
 }
 const settle = () => Bun.sleep(0);
@@ -83,6 +88,40 @@ afterEach(() => {
   forgetPage();
   for (const restore of restoreGlobals.splice(0).reverse()) restore();
 });
+
+test("modified and middle clicks keep native browser behavior", async () => {
+  const tab = browser();
+  for (const event of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
+    tab.click("/post", event);
+  }
+  await settle();
+  expect(tab.requests).toEqual([]);
+  expect(tab.prevented).toEqual([]);
+  expect(tab.pushes).toEqual([]);
+  expect(tab.renders).toEqual([]);
+  tab.click("/post");
+  expect(tab.requests.length).toBe(1);
+  expect(tab.prevented).toEqual(["/post"]);
+});
+
+for (const [attribute, options] of [
+  ["target=_blank", { target: "_blank" }],
+  ["download", { download: true }],
+  ["rel=external", { rel: "external" }],
+] as const) {
+  test(`links with ${attribute} keep native browser behavior`, async () => {
+    const tab = browser();
+    tab.click("/post", {}, options);
+    await settle();
+    expect(tab.prevented).toEqual([]);
+    expect(tab.requests).toEqual([]);
+    expect(tab.pushes).toEqual([]);
+
+    tab.click("/post");
+    expect(tab.prevented).toEqual(["/post"]);
+    expect(tab.requests.length).toBe(1);
+  });
+}
 
 for (const [ttl, policy] of [[0, ""], [300, "no-store"], [300, 'no-cache="Set-Cookie"']] as const) {
   test(`an adopted prefetch respects lifetime ${ttl} and policy '${policy}'`, async () => {
@@ -415,6 +454,38 @@ test("a failed fragment click during Back reloads the selected entry", async () 
   await settle();
   expect(tab.fallbacks).toEqual([["reload", "https://example.test/back#target"]]);
   expect(tab.pushes).toEqual([]);
+});
+
+// A server-only page answers navigation with an empty 204 and no page media type.
+const serverOnly = { "Content-Type": "", "Vary": "Accept" };
+
+test("clicking a server-only page falls back to a full page load", async () => {
+  const tab = browser();
+  tab.click("/static");
+  expect(tab.prevented).toEqual(["/static"]);
+  tab.requests[0].finish(0, "", 204, serverOnly);
+  await settle();
+  expect(tab.renders).toEqual([]);
+  expect(tab.pushes).toEqual([]);
+  expect(tab.fallbacks).toEqual([["assign", "https://example.test/static"]]);
+});
+
+test("hovering a server-only page prefetches without navigating", async () => {
+  const tab = browser();
+  tab.hover("/static");
+  expect(tab.requests.length).toBe(1);
+  tab.requests[0].finish(0, "", 204, serverOnly);
+  await settle();
+  expect(tab.renders).toEqual([]);
+  expect(tab.pushes).toEqual([]);
+  expect(tab.fallbacks).toEqual([]);
+
+  // The failed prefetch is not reused: the click asks again and loads the document.
+  tab.click("/static");
+  expect(tab.requests.length).toBe(2);
+  tab.requests[1].finish(0, "", 204, serverOnly);
+  await settle();
+  expect(tab.fallbacks).toEqual([["assign", "https://example.test/static"]]);
 });
 
 test("navigation accepts a mixed-case page media type with parameters", async () => {
