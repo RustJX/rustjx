@@ -55,6 +55,7 @@ fn dependency() -> Result<Dependency> {
         .filter_map(|scope| scope.get("dependencies")?.as_table())
         .flatten();
     let workspace = manifest.get("workspace");
+    let mut declared = false;
     let mut needs_workspace = false;
     for (key, mut spec) in dependencies {
         if spec.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
@@ -82,13 +83,17 @@ fn dependency() -> Result<Dependency> {
                 .iter()
                 .any(|field| spec.get(*field).is_some_and(toml::Value::is_str))
         {
-            return Ok(Dependency::Declared);
+            // Later entries can still inherit from a missing workspace entry.
+            declared = true;
+            continue;
         }
         return Err(error(
             "Invalid rustjx dependency in Cargo.toml. Specify a version, path or git URL.",
         ));
     }
-    if needs_workspace {
+    if declared {
+        Ok(Dependency::Declared)
+    } else if needs_workspace {
         Ok(Dependency::NeedsWorkspace)
     } else {
         Err(error(

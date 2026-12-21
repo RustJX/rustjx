@@ -233,3 +233,28 @@ fn dependency_checks_do_not_require_resolution() {
     let text = doctor(dir, 1);
     assert!(text.contains("Fix Cargo.toml"), "{text}");
 }
+
+#[test]
+fn declared_rustjx_does_not_hide_missing_workspace_entries() {
+    let app = starter();
+    let manifest = |workspace: &str| {
+        fs::write(
+            app.path().join("Cargo.toml"),
+            format!(
+                "[package]\nname = 'app'\n[dependencies]\nrustjx = '0.3'\n[target.'cfg(unix)'.dependencies]\nlibc.workspace = true\n{workspace}"
+            ),
+        )
+        .unwrap()
+    };
+    manifest("[workspace]");
+    let text = doctor(app.path(), 1);
+    assert!(text.contains("Dependency libc inherits"), "{text}");
+    assert!(text.contains("Blocking issues found: 1"), "{text}");
+
+    // Without a local [workspace], the entry may exist in a parent workspace.
+    for workspace in ["[workspace.dependencies]\nlibc = '0.2'", ""] {
+        manifest(workspace);
+        let text = doctor(app.path(), 0);
+        assert!(text.contains("RustJX dependency declared"), "{text}");
+    }
+}
