@@ -77,28 +77,37 @@ fn starter() -> tempfile::TempDir {
     app
 }
 
-#[test]
-fn starter_with_local_tools_never_runs_them() {
-    let app = starter();
-    let dir = app.path();
-    let shim = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
-    tool(dir.join("node_modules/.bin").join(shim));
+// Caches every platform's package and returns the metadata and binary paths.
+fn cache_esbuild(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     let packages: serde_json::Value =
         serde_json::from_str(include_str!("../src/packages.json")).unwrap();
+    let mut files = Vec::new();
     for (name, package) in packages.as_object().unwrap() {
         if !name.starts_with("@esbuild/") {
             continue;
         }
         let version = package["version"].as_str().unwrap();
         let cache = dir.join(format!("private-cache/rustjx/esbuild-{version}/{name}"));
-        let binary = if name.starts_with("@esbuild/win32-") {
+        let metadata = cache.join("package.json");
+        let binary = cache.join(if name.starts_with("@esbuild/win32-") {
             "esbuild.exe"
         } else {
             "bin/esbuild"
-        };
-        tool(cache.join(binary));
-        fs::write(cache.join("package.json"), package.to_string()).unwrap();
+        });
+        tool(binary.clone());
+        fs::write(&metadata, package.to_string()).unwrap();
+        files.push((metadata, binary));
     }
+    files
+}
+
+#[test]
+fn starter_with_local_tools_never_runs_them() {
+    let app = starter();
+    let dir = app.path();
+    let shim = if cfg!(windows) { "tsc.cmd" } else { "tsc" };
+    tool(dir.join("node_modules/.bin").join(shim));
+    cache_esbuild(dir);
 
     let text = doctor(dir, 0);
     assert!(text.contains("RustJX dependency declared"), "{text}");
@@ -119,6 +128,31 @@ fn missing_optional_tools_only_warn() {
     assert!(text.contains("WARN  TypeScript"), "{text}");
     assert!(text.contains("npm install --save-dev typescript"), "{text}");
     assert!(text.contains("No blocking issues found"), "{text}");
+}
+
+#[test]
+fn broken_esbuild_caches_need_repair() {
+    for (case, problem) in [
+        ("wrong version", "invalid package metadata"),
+        ("missing metadata", "invalid package metadata"),
+        ("missing binary", "no executable"),
+    ] {
+        let app = starter();
+        for (metadata, binary) in cache_esbuild(app.path()) {
+            match case {
+                "wrong version" => fs::write(metadata, r#"{"version":"0.0.0"}"#),
+                "missing metadata" => fs::remove_file(metadata),
+                _ => fs::remove_file(binary),
+            }
+            .unwrap();
+        }
+        let text = doctor(app.path(), 1);
+        assert!(text.contains("ERROR Cached esbuild"), "{case}: {text}");
+        assert!(text.contains(problem), "{case}: {text}");
+        assert!(text.contains("Delete rustjx/esbuild-"), "{case}: {text}");
+        assert!(text.contains("cargo rustjx build"), "{case}: {text}");
+        assert!(text.contains("Blocking issues found: 1"), "{case}: {text}");
+    }
 }
 
 #[test]

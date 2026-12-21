@@ -21,15 +21,22 @@ struct Package {
 type Packages = BTreeMap<String, Package>;
 const STARTER: &[&str] = &["react", "react-dom", "scheduler", "@types/react", "csstype"];
 
+fn is_installed(package: &Package, name: &str, dir: &Path) -> Result<bool> {
+    if !dir.exists() {
+        return Ok(false);
+    }
+    let version = installed_version(dir)?;
+    if version != package.version {
+        return Err(error(format!(
+            "Expected {name}@{}, found {version}. Install your project's dependencies with its package manager.",
+            package.version
+        )));
+    }
+    Ok(true)
+}
+
 fn install(package: &Package, name: &str, destination: &Path) -> Result<()> {
-    if destination.exists() {
-        let version = installed_version(destination)?;
-        if version != package.version {
-            return Err(error(format!(
-                "Expected {name}@{}, found {version}. Install your project's dependencies with its package manager.",
-                package.version
-            )));
-        }
+    if is_installed(package, name, destination)? {
         return Ok(());
     }
 
@@ -162,18 +169,31 @@ fn esbuild_cache() -> Result<(String, Package, PathBuf)> {
 }
 
 pub fn esbuild_cached() -> Result<bool> {
-    let (_, _, cache) = esbuild_cache()?;
-    let binary = cache.join(ESBUILD_BINARY);
-    let Ok(metadata) = binary.metadata() else {
-        return Ok(false);
+    let (platform, tool, cache) = esbuild_cache().map_err(|cause| {
+        error(format!(
+            "{cause}. Check the target platform and CARGO_HOME for the esbuild cache."
+        ))
+    })?;
+    // Installer errors reveal the cache path and suggest a repair that does not apply here.
+    let broken = |problem: &str| {
+        error(format!(
+            "Cached esbuild {problem}. Delete rustjx/esbuild-{}/{platform} under CARGO_HOME (default ~/.cargo), then run cargo rustjx build to download it again.",
+            tool.version
+        ))
     };
-    if !metadata.is_file() {
+    let cached = is_installed(&tool, &platform, &cache)
+        .map_err(|_| broken("has invalid package metadata"))?;
+    if !cached {
         return Ok(false);
+    }
+    let binary = cache.join(ESBUILD_BINARY);
+    if !binary.is_file() {
+        return Err(broken("has no executable"));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
+        if binary.metadata()?.permissions().mode() & 0o111 == 0 {
             return Err(error(
                 "Cached esbuild has no execute permission. Restore execute permissions on the cached binary.",
             ));

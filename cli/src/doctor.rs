@@ -142,9 +142,7 @@ pub(super) fn run() -> Result<()> {
         Ok(false) => {
             println!("WARN  esbuild is not cached yet. The first build needs internet access.")
         }
-        Err(cause) => fail(&format!(
-            "{cause}. Check the target platform and CARGO_HOME for the esbuild cache."
-        )),
+        Err(cause) => fail(&cause.to_string()),
     }
     if typescript_command().is_some() {
         println!("OK    Local TypeScript compiler found");
