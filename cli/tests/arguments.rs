@@ -84,16 +84,38 @@ fn ambiguous_or_unrelated_commands_flags_and_invalid_arguments_have_no_hint() {
     }
 }
 
-#[test]
-fn help_prints_usage_and_succeeds() {
+fn successful_output(args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_cargo-rustjx"))
-        .args(["rustjx", "--help"])
+        .args(args)
         .output()
         .unwrap();
-    assert!(output.status.success());
-    assert!(output.stderr.is_empty());
-    assert!(output.stdout.starts_with(b"Usage: cargo rustjx"));
-    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "failed for {args:?}");
+    assert!(output.stderr.is_empty(), "unexpected stderr for {args:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn version_flags_print_the_package_version() {
+    let version = format!("cargo-rustjx {}\n", env!("CARGO_PKG_VERSION"));
+    for flag in ["--version", "-V"] {
+        assert_eq!(successful_output(&[flag]), version);
+        assert_eq!(successful_output(&["rustjx", flag]), version);
+    }
+}
+
+#[test]
+fn help_prints_usage_and_succeeds() {
+    let stdout = successful_output(&["rustjx", "--help"]);
+    for args in [
+        &[][..],
+        &["-h"],
+        &["--help"],
+        &["rustjx"],
+        &["rustjx", "-h"],
+    ] {
+        assert_eq!(successful_output(args), stdout, "help for {args:?}");
+    }
+    assert!(stdout.starts_with("Usage: cargo rustjx"));
     assert!(stdout.contains("check"), "unexpected help: {stdout}");
     assert!(
         stdout.contains("cargo rustjx doctor"),
