@@ -16,4 +16,4 @@ Use `cargo rustjx build` to build frontend assets and, with a matching engine, e
 
 Projects with a flat npm v3 lockfile can set `"rustjx": { "installFromLockfile": true }` in `package.json` to install their locked runtime dependencies with Rust. This mode supports public npm registry packages with SHA-512 integrity and no lifecycle installation steps. Use `cargo rustjx esbuild` to run the same standalone bundler from a build script.
 
-Edit `app/page.tsx` to change the home page. Restart `cargo rustjx dev` after edits.
+Run `cargo rustjx dev` to watch project source files, including `.rustjx.config`. It rebuilds frontend assets and the Rust application, restarts the server, and reloads open pages after a successful build. Build errors stay in the terminal while the last working server keeps running; fixing the source recovers in the same session.

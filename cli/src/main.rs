@@ -1,5 +1,6 @@
 mod build;
 mod config;
+mod dev;
 mod doctor;
 mod packages;
 mod prerender;
@@ -56,7 +57,7 @@ const BUILTIN_COMMANDS: &[&str] = &[
     "esbuild",
 ];
 
-const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx build\n       cargo rustjx check\n       cargo rustjx doctor\n       cargo rustjx dev\n       cargo rustjx server-bundle <input.ts> <output.js> [--runtime=auto|native|nodejs]\n       cargo rustjx esbuild [args...]\n\nCommands:\n  new [project-name]   Create a new RustJX application\n  build                Build the application's client assets\n  check                Type-check the application with its tsconfig.json, emitting no JavaScript\n  doctor               Check local application setup offline without making changes\n  dev                  Build client assets, then run the application with cargo run\n  server-bundle        Bundle a trusted TypeScript handler for V8\n  esbuild [args...]    Run the esbuild bundled with RustJX, passing it the arguments\n\ncheck runs the application's own TypeScript compiler. If it is not installed,\nadd it as a dev dependency first, for example: npm install --save-dev typescript";
+const HELP: &str = "Usage: cargo rustjx new [project-name]\n       cargo rustjx build\n       cargo rustjx check\n       cargo rustjx doctor\n       cargo rustjx dev\n       cargo rustjx server-bundle <input.ts> <output.js> [--runtime=auto|native|nodejs]\n       cargo rustjx esbuild [args...]\n\nCommands:\n  new [project-name]   Create a new RustJX application\n  build                Build the application's client assets\n  check                Type-check the application with its tsconfig.json, emitting no JavaScript\n  doctor               Check local application setup offline without making changes\n  dev                  Watch project files, rebuild, and reload the browser\n  server-bundle        Bundle a trusted TypeScript handler for V8\n  esbuild [args...]    Run the esbuild bundled with RustJX, passing it the arguments\n\ncheck runs the application's own TypeScript compiler. If it is not installed,\nadd it as a dev dependency first, for example: npm install --save-dev typescript";
 
 fn subcommand_help(command: &str) -> Option<&'static str> {
     Some(match command {
@@ -69,7 +70,7 @@ fn subcommand_help(command: &str) -> Option<&'static str> {
             "Usage: cargo rustjx doctor\nCheck local application setup offline without making changes."
         }
         "dev" => {
-            "Usage: cargo rustjx dev\nBuild client assets, then run the application with cargo run."
+            "Usage: cargo rustjx dev\nWatch project files, rebuild the application and reload the browser."
         }
         "server-bundle" => {
             "Usage: cargo rustjx server-bundle <input.ts> <output.js> [--runtime=auto|native|nodejs]\nBundle a trusted TypeScript handler for V8."
@@ -317,7 +318,5 @@ fn typescript_command() -> Option<Command> {
 }
 
 fn dev() -> Result<()> {
-    build::assets(packages::Dependencies::Install, false)?;
-    run(Command::new("cargo").arg("run"))?;
-    Ok(())
+    dev::run()
 }

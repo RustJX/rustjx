@@ -17,7 +17,7 @@ cargo run
 
 The CLI downloads the pinned standalone esbuild and starter React packages, verifies their checksums, and compiles your app. For projects with additional npm dependencies, install them with your preferred package manager before building.
 
-Open [localhost:3000](http://localhost:3000). To change the home page, edit `app/page.tsx` and restart `cargo rustjx dev`.
+Open [localhost:3000](http://localhost:3000). To change the home page, run `cargo rustjx dev`: it watches project source files, rebuilds, restarts the server and reloads open pages. Build errors stay visible in the terminal; fixing the source recovers in the same session.
 
 > [!TIP]
 > **From your terminal to the cloud.**

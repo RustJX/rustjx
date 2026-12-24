@@ -8,12 +8,15 @@ cargo run
 
 Open [http://localhost:3000](http://localhost:3000).
 
-Edit `app/page.tsx` to change the home page. Stop the server with Ctrl+C, then
-rebuild and serve the app:
+For automatic rebuilds and browser reloads, run:
 
 ```sh
 cargo rustjx dev
 ```
+
+It watches source files in the project, rebuilds after each save and restarts the
+server. Open pages reload when the new build is ready. Compilation errors stay in
+the terminal and the last working server keeps serving until you fix them.
 
 ## Check TypeScript
 

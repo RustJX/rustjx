@@ -109,6 +109,7 @@ pub struct App {
     pub(crate) static_dir: Option<std::path::PathBuf>,
     #[cfg(feature = "v8")]
     v8: Option<crate::v8_renderer::Pool>,
+    dev_generation: Option<String>,
     pub(crate) default_address: &'static str,
     schema_version: String,
     engine: Router<Site>,
@@ -137,10 +138,12 @@ impl App {
             static_dir: None,
             #[cfg(feature = "v8")]
             v8: None,
+            dev_generation: None,
             default_address: "127.0.0.1:3000",
             schema_version: String::new(),
             engine: Router::new()
                 .route(assets::EVENTS, get(events))
+                .route(assets::DEV, get(assets::dev))
                 .route(assets::VERSIONED, get(assets::versioned))
                 .route(
                     assets::CLIENT,
@@ -182,6 +185,12 @@ impl App {
             metadata: BTreeMap::new(),
             client_cache: Duration::ZERO,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_dev_generation(mut self, generation: impl Into<String>) -> Self {
+        self.dev_generation = Some(generation.into());
+        self
     }
 
     #[doc(hidden)]
@@ -342,8 +351,10 @@ impl App {
         T: 'static,
     {
         assert!(
-            !matches!(route, assets::EVENTS | assets::CLIENT | assets::STYLES)
-                && !assets::versioned_path(route),
+            !matches!(
+                route,
+                assets::EVENTS | assets::DEV | assets::CLIENT | assets::STYLES
+            ) && !assets::versioned_path(route),
             "GET {route} is reserved by RustJX"
         );
         assert!(
@@ -395,7 +406,10 @@ impl App {
             !assets::versioned_path(route),
             "{route} is reserved for RustJX assets"
         );
-        if matches!(route, assets::EVENTS | assets::CLIENT | assets::STYLES) {
+        if matches!(
+            route,
+            assets::EVENTS | assets::DEV | assets::CLIENT | assets::STYLES
+        ) {
             // Axum checks method overlap here and reports the reserved method and path.
             self.engine = self.engine.route(route, methods);
             return self;
@@ -457,7 +471,13 @@ impl App {
         } else {
             None
         };
+        let dev_generation = self.dev_generation.or_else(|| {
+            std::env::var("RUSTJX_DEV_GENERATION")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
         let site = Site(Arc::new(Settings {
+            dev_generation,
             build_id,
             client_assets: self.client_assets,
             revalidator: self.revalidator,
@@ -505,6 +525,7 @@ impl App {
 }
 
 struct Settings {
+    dev_generation: Option<String>,
     build_id: String,
     client_assets: ClientAssets,
     revalidator: Revalidator,
@@ -583,6 +604,10 @@ impl Site {
 
     pub(crate) fn client_assets(&self) -> &ClientAssets {
         &self.0.client_assets
+    }
+
+    pub(crate) fn dev_generation(&self) -> Option<&str> {
+        self.0.dev_generation.as_deref()
     }
 
     pub fn revalidator(&self) -> Revalidator {
@@ -786,6 +811,17 @@ impl Page {
             revalidation: PageStamp,
         }
         let mount = escape(&self.mount);
+        let reload = settings.dev_generation.as_deref().map_or_else(String::new, |generation| {
+            let generation = serde_json::to_string(generation)
+                .unwrap_or_else(|_| "\"\"".into())
+                .replace('<', "\\u003c");
+            let endpoint = serde_json::to_string(&format!("{}/_rustjx/dev", self.mount))
+                .unwrap_or_else(|_| "\"/_rustjx/dev\"".into())
+                .replace('<', "\\u003c");
+            format!(
+                r#"<script>let dev={generation};setInterval(async()=>{{try{{let response=await fetch({endpoint},{{cache:"no-store"}});if(response.ok){{let next=await response.text();if(next&&next!==dev)location.reload()}}}}catch{{}}}},500)</script>"#
+            )
+        });
         let input = Input {
             lang: self.locale,
             build_id: settings.build_id.clone(),
@@ -851,7 +887,7 @@ impl Page {
                             )
                         };
                         (status, Html(format!(
-                            r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="generator" content="RustJX">{head}<link rel="stylesheet" href="{mount}{stylesheet}"></head><body><div id="root">{}</div>{bootstrap}</body></html>"#,
+                            r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="generator" content="RustJX">{head}<link rel="stylesheet" href="{mount}{stylesheet}"></head><body><div id="root">{}</div>{bootstrap}{reload}</body></html>"#,
                             page.html
                         ))).into_response()
                     }).map_err(server_error)
@@ -952,6 +988,7 @@ mod tests {
 
     fn site() -> Site {
         Site(Arc::new(Settings {
+            dev_generation: None,
             build_id: ASSETS.compatibility_id("", "en", []),
             client_assets: ClientAssets::new(ASSETS),
             revalidator: Revalidator::new(),

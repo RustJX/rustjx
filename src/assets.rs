@@ -13,6 +13,7 @@ pub(crate) const VERSIONED: &str = "/assets/rustjx-v1-{name}";
 pub(crate) const CLIENT: &str = "/assets/client.js";
 pub(crate) const STYLES: &str = "/assets/style.css";
 pub(crate) const EVENTS: &str = "/_rustjx/revalidation";
+pub(crate) const DEV: &str = "/_rustjx/dev";
 
 pub(crate) fn versioned_path(path: &str) -> bool {
     path.strip_prefix("/assets/rustjx-v1-")
@@ -89,6 +90,20 @@ pub(crate) async fn versioned(
                 (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
             ],
             content,
+        )
+            .into_response(),
+        None => (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response(),
+    }
+}
+
+pub(crate) async fn dev(State(site): State<Site>) -> Response {
+    match site.dev_generation() {
+        Some(generation) => (
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            generation.to_owned(),
         )
             .into_response(),
         None => (StatusCode::NOT_FOUND, [(header::CACHE_CONTROL, "no-store")]).into_response(),
