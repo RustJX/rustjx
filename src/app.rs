@@ -143,7 +143,6 @@ impl App {
             schema_version: String::new(),
             engine: Router::new()
                 .route(assets::EVENTS, get(events))
-                .route(assets::DEV, get(assets::dev))
                 .route(assets::VERSIONED, get(assets::versioned))
                 .route(
                     assets::CLIENT,
@@ -191,6 +190,14 @@ impl App {
     pub fn with_dev_generation(mut self, generation: impl Into<String>) -> Self {
         self.dev_generation = Some(generation.into());
         self
+    }
+
+    /// Whether the dev reload endpoint is active. The endpoint is reserved only
+    /// while it is serving generations, so an application may own that path in
+    /// production.
+    fn dev_enabled(&self) -> bool {
+        self.dev_generation.is_some()
+            || std::env::var("RUSTJX_DEV_GENERATION").is_ok_and(|value| !value.is_empty())
     }
 
     #[doc(hidden)]
@@ -351,10 +358,9 @@ impl App {
         T: 'static,
     {
         assert!(
-            !matches!(
-                route,
-                assets::EVENTS | assets::DEV | assets::CLIENT | assets::STYLES
-            ) && !assets::versioned_path(route),
+            !matches!(route, assets::EVENTS | assets::CLIENT | assets::STYLES)
+                && (route != assets::DEV || !self.dev_enabled())
+                && !assets::versioned_path(route),
             "GET {route} is reserved by RustJX"
         );
         assert!(
@@ -406,10 +412,15 @@ impl App {
             !assets::versioned_path(route),
             "{route} is reserved for RustJX assets"
         );
-        if matches!(
-            route,
-            assets::EVENTS | assets::DEV | assets::CLIENT | assets::STYLES
-        ) {
+        if route == assets::DEV {
+            assert!(
+                !self.dev_enabled(),
+                "GET {route} is reserved by RustJX while dev reload is enabled"
+            );
+            self.router = self.router.route(route, methods);
+            return self;
+        }
+        if matches!(route, assets::EVENTS | assets::CLIENT | assets::STYLES) {
             // Axum checks method overlap here and reports the reserved method and path.
             self.engine = self.engine.route(route, methods);
             return self;
@@ -476,6 +487,7 @@ impl App {
                 .ok()
                 .filter(|value| !value.is_empty())
         });
+        let dev_enabled = dev_generation.is_some();
         let site = Site(Arc::new(Settings {
             dev_generation,
             build_id,
@@ -516,8 +528,13 @@ impl App {
         let pages = router
             .fallback(|page: Page| async move { page.not_found().await })
             .with_state(site.clone());
-        Ok(self
-            .engine
+        // The reload endpoint exists only while a dev generation is configured,
+        // so applications can register their own route at that path in production.
+        let mut engine = self.engine;
+        if dev_enabled {
+            engine = engine.route(assets::DEV, get(assets::dev));
+        }
+        Ok(engine
             .layer(Extension(Arc::new(Semaphore::new(self.stream_limit))))
             .with_state(site)
             .fallback_service(self.redirects.fallback_service(pages)))
@@ -819,7 +836,7 @@ impl Page {
                 .unwrap_or_else(|_| "\"/_rustjx/dev\"".into())
                 .replace('<', "\\u003c");
             format!(
-                r#"<script>let dev={generation};setInterval(async()=>{{try{{let response=await fetch({endpoint},{{cache:"no-store"}});if(response.ok){{let next=await response.text();if(next&&next!==dev)location.reload()}}}}catch{{}}}},500)</script>"#
+                r#"<script>let dev={generation};setInterval(async()=>{{try{{let response=await fetch({endpoint},{{cache:"no-store"}});if(response.ok){{let next=new TextDecoder("utf-8",{{ignoreBOM:true}}).decode(await response.arrayBuffer());if(next&&next!==dev)location.reload()}}}}catch{{}}}},500)</script>"#
             )
         });
         let input = Input {

@@ -168,11 +168,11 @@ async fn production_does_not_serve_dev_generation_or_reload_script() {
         .page("/", |page: Page| async {
             page.render((), Metadata::default()).await
         })
+        .api("/_rustjx/dev", get(|| async { "owned" }))
         .into_router(Url::parse("https://example.test/").unwrap());
     let response = fetch(&router, "/_rustjx/dev", "GET").await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    assert_eq!(text(response).await, "");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(text(response).await, "owned");
     let html = text(fetch(&router, "/", "GET").await).await;
     assert!(!html.contains("let dev="), "{html}");
 }
@@ -193,7 +193,9 @@ async fn dev_generation_escapes_script_breaking_characters() {
 #[test]
 #[should_panic(expected = "GET /_rustjx/dev")]
 fn reserved_dev_endpoint_is_diagnosed_during_registration() {
-    App::new("en", NEW).api("/_rustjx/dev", get(|| async {}));
+    App::new("en", NEW)
+        .with_dev_generation("session-1")
+        .api("/_rustjx/dev", get(|| async {}));
 }
 
 #[tokio::test]

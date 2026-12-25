@@ -4,22 +4,54 @@ use std::{
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use crate::{Result, build, config::Config, error, packages, prerender};
+use crate::{Result, build, error, packages, prerender};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 const SETTLE_TIME: Duration = Duration::from_millis(150);
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
 const IGNORED: &[&str] = &["target", "node_modules", "dist", ".git"];
-const SOURCE_EXTENSIONS: &[&str] = &[
-    "tsx", "ts", "jsx", "js", "mjs", "cjs", "css", "rs", "toml", "json",
-];
+// Editors and local services write these while the watcher runs; watching them
+// would feed the watcher its own output and rebuild in a loop.
+const IGNORED_SUFFIXES: &[&str] = &[".log", ".tmp", ".swp", ".swo", ".bak", ".port"];
 
 type Stamp = (u128, u64);
 type Snapshot = BTreeMap<PathBuf, Stamp>;
+
+#[cfg(unix)]
+mod signal {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static TERMINATED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn terminate(_: libc::c_int) {
+        TERMINATED.store(true, Ordering::SeqCst);
+    }
+
+    pub fn install() {
+        unsafe {
+            libc::signal(libc::SIGTERM, terminate as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, terminate as *const () as libc::sighandler_t);
+        }
+    }
+
+    pub fn terminated() -> bool {
+        TERMINATED.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(not(unix))]
+mod signal {
+    pub fn install() {}
+
+    pub fn terminated() -> bool {
+        false
+    }
+}
 
 fn stamp(meta: &fs::Metadata) -> Stamp {
     let modified = meta
@@ -31,16 +63,12 @@ fn stamp(meta: &fs::Metadata) -> Stamp {
 }
 
 fn ignored(name: &OsStr) -> bool {
-    name.to_str()
-        .is_some_and(|name| name.starts_with('.') || IGNORED.contains(&name))
-}
-
-fn watched(path: &Path) -> bool {
-    path.file_name() == Some(OsStr::new(".rustjx.config"))
-        || path
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|ext| SOURCE_EXTENSIONS.contains(&ext))
+    let Some(name) = name.to_str() else {
+        return true;
+    };
+    name.starts_with('.')
+        || IGNORED.contains(&name)
+        || IGNORED_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
 fn scan(path: &Path, files: &mut Snapshot) {
@@ -51,9 +79,9 @@ fn scan(path: &Path, files: &mut Snapshot) {
         return;
     }
     if meta.is_file() {
-        if watched(path) {
-            files.insert(path.to_path_buf(), stamp(&meta));
-        }
+        // Build inputs have arbitrary extensions (`include_str!("message.txt")`),
+        // so every non-ignored file is a watch input.
+        files.insert(path.to_path_buf(), stamp(&meta));
         return;
     }
     if !meta.is_dir() {
@@ -78,10 +106,24 @@ fn snapshot() -> Snapshot {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let path = entry.path();
-        if name == OsStr::new(".rustjx.config") {
+        if !ignored(&name) {
             scan(&path, &mut files);
-        } else if !ignored(&name) {
-            scan(&path, &mut files);
+        }
+    }
+    // A root config may be a symlink to a file outside the scanned tree.
+    if let Ok(target) = fs::canonicalize(".rustjx.config")
+        && let Ok(meta) = fs::metadata(&target)
+        && meta.is_file()
+    {
+        files.insert(target, stamp(&meta));
+    }
+    // Cargo reads project-local configuration for `[env]`, runner selection and
+    // build overrides. The directory is dot-prefixed, so add it explicitly.
+    for path in [Path::new(".cargo/config.toml"), Path::new(".cargo/config")] {
+        if let Ok(meta) = fs::metadata(path)
+            && meta.is_file()
+        {
+            files.insert(path.to_path_buf(), stamp(&meta));
         }
     }
     files
@@ -106,12 +148,18 @@ fn check_child(child: &mut Option<Child>) {
 
 fn wait_for_change(previous: &Snapshot, child: &mut Option<Child>) -> Snapshot {
     loop {
+        if signal::terminated() {
+            return previous.clone();
+        }
         check_child(child);
         let next = snapshot();
         if &next != previous {
             let mut last = next;
             let mut deadline = Instant::now() + SETTLE_TIME;
             loop {
+                if signal::terminated() {
+                    return previous.clone();
+                }
                 if Instant::now() >= deadline {
                     return last;
                 }
@@ -127,15 +175,54 @@ fn wait_for_change(previous: &Snapshot, child: &mut Option<Child>) -> Snapshot {
     }
 }
 
+#[cfg(unix)]
+fn terminate_child(process: &mut Child) {
+    let pid = process.id() as i32;
+    // The server runs in its own process group, so one signal reaches the whole
+    // tree (cargo run and the binary it launches).
+    unsafe {
+        if libc::kill(-pid, libc::SIGTERM) != 0 {
+            let _ = libc::kill(pid, libc::SIGTERM);
+        }
+    }
+    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    while Instant::now() < deadline {
+        if matches!(process.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
+    let _ = process.kill();
+}
+
+#[cfg(windows)]
+fn terminate_child(process: &mut Child) {
+    let _ = Command::new("taskkill")
+        .args(["/PID", &process.id().to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = process.kill();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_child(process: &mut Child) {
+    let _ = process.kill();
+}
+
 fn stop_child(child: &mut Option<Child>) {
     if let Some(mut process) = child.take() {
-        let _ = process.kill();
+        terminate_child(&mut process);
         let _ = process.wait();
     }
 }
 
 fn preflight() -> Result<()> {
-    Config::read()?.address()?;
+    // Manifest parsing, dependency resolution and config parsing all run inside
+    // the watched retry loop, so a broken file at startup recovers in place.
     for file in ["Cargo.toml", "package.json", "app/style.css"] {
         if !Path::new(file).is_file() {
             return Err(error(format!(
@@ -143,17 +230,17 @@ fn preflight() -> Result<()> {
             )));
         }
     }
-    crate::project()?;
     Ok(())
 }
 
-fn rebuild() -> Result<PathBuf> {
+fn rebuild() -> Result<Option<String>> {
     build::assets(packages::Dependencies::Install, false)?;
     let (_, _, binary) = crate::project()?;
-    prerender::compile_dev(binary.as_deref())
+    prerender::compile_dev(binary.as_deref())?;
+    Ok(binary)
 }
 
-fn rebuild_until_stable(current: &mut Snapshot) -> Result<PathBuf> {
+fn rebuild_until_stable(current: &mut Snapshot) -> Result<Option<String>> {
     loop {
         let before = snapshot();
         let result = rebuild();
@@ -166,32 +253,50 @@ fn rebuild_until_stable(current: &mut Snapshot) -> Result<PathBuf> {
     }
 }
 
+/// Launch the application through Cargo so its configured target runner and
+/// `[env]` values are applied to the server process.
+fn spawn(binary: Option<&str>, generation: &str) -> std::io::Result<Child> {
+    let mut command = Command::new("cargo");
+    command.args(["run", "--quiet"]);
+    if let Some(binary) = binary {
+        command.args(["--bin", binary]);
+    }
+    command
+        .env("RUSTJX_DEV_GENERATION", generation)
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn()
+}
+
 /// Rebuild the application on source changes and restart its server.
 pub fn run() -> Result<()> {
     preflight()?;
+    signal::install();
     let session = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_nanos());
     let mut generation = 0u64;
     let mut child = None;
     let mut current = snapshot();
-    loop {
+    while !signal::terminated() {
         match rebuild_until_stable(&mut current) {
-            Ok(executable) => {
+            Ok(binary) => {
                 stop_child(&mut child);
                 generation += 1;
                 let generation = format!("{session}-{generation}");
-                let mut command = Command::new(&executable);
-                command.env("RUSTJX_DEV_GENERATION", &generation);
-                match command.spawn() {
+                match spawn(binary.as_deref(), &generation) {
                     Ok(process) => {
                         eprintln!("dev: watching project files (generation {generation})");
                         child = Some(process);
                     }
                     Err(cause) => {
                         eprintln!(
-                            "dev: could not start {}: {cause}\ndev: waiting for changes...",
-                            executable.display()
+                            "dev: could not start the server: {cause}\ndev: waiting for changes..."
                         );
                     }
                 }
@@ -202,4 +307,6 @@ pub fn run() -> Result<()> {
         }
         current = wait_for_change(&current, &mut child);
     }
+    stop_child(&mut child);
+    Ok(())
 }
