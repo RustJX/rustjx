@@ -131,6 +131,74 @@ fn reserved_get_is_diagnosed_during_registration() {
 }
 
 #[tokio::test]
+async fn dev_generation_exposes_a_no_store_endpoint_and_reloads_html() {
+    let router = App::new("en", OLD)
+        .with_dev_generation("session-1")
+        .page("/", |page: Page| async {
+            page.render((), Metadata::default()).await
+        })
+        .into_router(Url::parse("https://example.test/").unwrap());
+    let response = fetch(&router, "/_rustjx/dev", "GET").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert!(
+        response.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain")
+    );
+    assert_eq!(text(response).await, "session-1");
+    let html = text(fetch(&router, "/", "GET").await).await;
+    assert!(html.contains(r#"let dev="session-1""#), "{html}");
+    assert!(html.contains(r#"fetch("/_rustjx/dev""#), "{html}");
+    assert!(html.contains("location.reload()"), "{html}");
+
+    let nested = Router::new().nest("/blog", router);
+    assert_eq!(
+        text(fetch(&nested, "/blog/_rustjx/dev", "GET").await).await,
+        "session-1"
+    );
+    let html = text(fetch(&nested, "/blog", "GET").await).await;
+    assert!(html.contains(r#"fetch("/blog/_rustjx/dev""#), "{html}");
+}
+
+#[tokio::test]
+async fn production_does_not_serve_dev_generation_or_reload_script() {
+    let router = App::new("en", OLD)
+        .page("/", |page: Page| async {
+            page.render((), Metadata::default()).await
+        })
+        .api("/_rustjx/dev", get(|| async { "owned" }))
+        .into_router(Url::parse("https://example.test/").unwrap());
+    let response = fetch(&router, "/_rustjx/dev", "GET").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(text(response).await, "owned");
+    let html = text(fetch(&router, "/", "GET").await).await;
+    assert!(!html.contains("let dev="), "{html}");
+}
+
+#[tokio::test]
+async fn dev_generation_escapes_script_breaking_characters() {
+    let router = App::new("en", OLD)
+        .with_dev_generation("</script><script>alert(1)</script>")
+        .page("/", |page: Page| async {
+            page.render((), Metadata::default()).await
+        })
+        .into_router(Url::parse("https://example.test/").unwrap());
+    let html = text(fetch(&router, "/", "GET").await).await;
+    assert!(!html.contains("</script><script>alert(1)"), "{html}");
+    assert!(html.contains(r#"let dev="\u003c/script>"#), "{html}");
+}
+
+#[test]
+#[should_panic(expected = "GET /_rustjx/dev")]
+fn reserved_dev_endpoint_is_diagnosed_during_registration() {
+    App::new("en", NEW)
+        .with_dev_generation("session-1")
+        .api("/_rustjx/dev", get(|| async {}));
+}
+
+#[tokio::test]
 async fn application_can_serve_brand_assets() {
     let app = App::new("en", OLD)
         .api("/assets/rustjx-logo.svg", get(|| async { "logo" }))

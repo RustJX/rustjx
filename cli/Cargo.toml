@@ -23,3 +23,6 @@ tar = "0.4"
 tempfile = "3"
 toml = { version = "1", default-features = false, features = ["std", "parse", "serde"] }
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

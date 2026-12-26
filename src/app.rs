@@ -109,6 +109,7 @@ pub struct App {
     pub(crate) static_dir: Option<std::path::PathBuf>,
     #[cfg(feature = "v8")]
     v8: Option<crate::v8_renderer::Pool>,
+    dev_generation: Option<String>,
     pub(crate) default_address: &'static str,
     schema_version: String,
     engine: Router<Site>,
@@ -137,6 +138,7 @@ impl App {
             static_dir: None,
             #[cfg(feature = "v8")]
             v8: None,
+            dev_generation: None,
             default_address: "127.0.0.1:3000",
             schema_version: String::new(),
             engine: Router::new()
@@ -182,6 +184,20 @@ impl App {
             metadata: BTreeMap::new(),
             client_cache: Duration::ZERO,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn with_dev_generation(mut self, generation: impl Into<String>) -> Self {
+        self.dev_generation = Some(generation.into());
+        self
+    }
+
+    /// Whether the dev reload endpoint is active. The endpoint is reserved only
+    /// while it is serving generations, so an application may own that path in
+    /// production.
+    fn dev_enabled(&self) -> bool {
+        self.dev_generation.is_some()
+            || std::env::var("RUSTJX_DEV_GENERATION").is_ok_and(|value| !value.is_empty())
     }
 
     #[doc(hidden)]
@@ -343,6 +359,7 @@ impl App {
     {
         assert!(
             !matches!(route, assets::EVENTS | assets::CLIENT | assets::STYLES)
+                && (route != assets::DEV || !self.dev_enabled())
                 && !assets::versioned_path(route),
             "GET {route} is reserved by RustJX"
         );
@@ -395,6 +412,14 @@ impl App {
             !assets::versioned_path(route),
             "{route} is reserved for RustJX assets"
         );
+        if route == assets::DEV {
+            assert!(
+                !self.dev_enabled(),
+                "GET {route} is reserved by RustJX while dev reload is enabled"
+            );
+            self.router = self.router.route(route, methods);
+            return self;
+        }
         if matches!(route, assets::EVENTS | assets::CLIENT | assets::STYLES) {
             // Axum checks method overlap here and reports the reserved method and path.
             self.engine = self.engine.route(route, methods);
@@ -457,7 +482,14 @@ impl App {
         } else {
             None
         };
+        let dev_generation = self.dev_generation.or_else(|| {
+            std::env::var("RUSTJX_DEV_GENERATION")
+                .ok()
+                .filter(|value| !value.is_empty())
+        });
+        let dev_enabled = dev_generation.is_some();
         let site = Site(Arc::new(Settings {
+            dev_generation,
             build_id,
             client_assets: self.client_assets,
             revalidator: self.revalidator,
@@ -496,8 +528,13 @@ impl App {
         let pages = router
             .fallback(|page: Page| async move { page.not_found().await })
             .with_state(site.clone());
-        Ok(self
-            .engine
+        // The reload endpoint exists only while a dev generation is configured,
+        // so applications can register their own route at that path in production.
+        let mut engine = self.engine;
+        if dev_enabled {
+            engine = engine.route(assets::DEV, get(assets::dev));
+        }
+        Ok(engine
             .layer(Extension(Arc::new(Semaphore::new(self.stream_limit))))
             .with_state(site)
             .fallback_service(self.redirects.fallback_service(pages)))
@@ -505,6 +542,7 @@ impl App {
 }
 
 struct Settings {
+    dev_generation: Option<String>,
     build_id: String,
     client_assets: ClientAssets,
     revalidator: Revalidator,
@@ -583,6 +621,10 @@ impl Site {
 
     pub(crate) fn client_assets(&self) -> &ClientAssets {
         &self.0.client_assets
+    }
+
+    pub(crate) fn dev_generation(&self) -> Option<&str> {
+        self.0.dev_generation.as_deref()
     }
 
     pub fn revalidator(&self) -> Revalidator {
@@ -786,6 +828,17 @@ impl Page {
             revalidation: PageStamp,
         }
         let mount = escape(&self.mount);
+        let reload = settings.dev_generation.as_deref().map_or_else(String::new, |generation| {
+            let generation = serde_json::to_string(generation)
+                .unwrap_or_else(|_| "\"\"".into())
+                .replace('<', "\\u003c");
+            let endpoint = serde_json::to_string(&format!("{}/_rustjx/dev", self.mount))
+                .unwrap_or_else(|_| "\"/_rustjx/dev\"".into())
+                .replace('<', "\\u003c");
+            format!(
+                r#"<script>let dev={generation};setInterval(async()=>{{try{{let response=await fetch({endpoint},{{cache:"no-store"}});if(response.ok){{let next=new TextDecoder("utf-8",{{ignoreBOM:true}}).decode(await response.arrayBuffer());if(next&&next!==dev)location.reload()}}}}catch{{}}}},500)</script>"#
+            )
+        });
         let input = Input {
             lang: self.locale,
             build_id: settings.build_id.clone(),
@@ -851,7 +904,7 @@ impl Page {
                             )
                         };
                         (status, Html(format!(
-                            r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="generator" content="RustJX">{head}<link rel="stylesheet" href="{mount}{stylesheet}"></head><body><div id="root">{}</div>{bootstrap}</body></html>"#,
+                            r#"<!doctype html><html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="generator" content="RustJX">{head}<link rel="stylesheet" href="{mount}{stylesheet}"></head><body><div id="root">{}</div>{bootstrap}{reload}</body></html>"#,
                             page.html
                         ))).into_response()
                     }).map_err(server_error)
@@ -952,6 +1005,7 @@ mod tests {
 
     fn site() -> Site {
         Site(Arc::new(Settings {
+            dev_generation: None,
             build_id: ASSETS.compatibility_id("", "en", []),
             client_assets: ClientAssets::new(ASSETS),
             revalidator: Revalidator::new(),

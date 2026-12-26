@@ -12,13 +12,19 @@ use serde::Deserialize;
 
 use crate::{Result, error};
 
-pub fn compile(binary: Option<&str>, for_host: bool) -> Result<PathBuf> {
+fn compile_binaries(
+    binary: Option<&str>,
+    release: bool,
+    for_host: bool,
+    failure: &str,
+) -> Result<Vec<PathBuf>> {
     let mut cargo = Command::new("cargo");
-    cargo.args([
-        "build",
-        "--release",
-        "--message-format=json-render-diagnostics",
-    ]);
+    cargo
+        .arg("build")
+        .arg("--message-format=json-render-diagnostics");
+    if release {
+        cargo.arg("--release");
+    }
     if for_host {
         cargo.args(["--target", "host-tuple"]);
     }
@@ -29,7 +35,7 @@ pub fn compile(binary: Option<&str>, for_host: bool) -> Result<PathBuf> {
     }
     let output = cargo.stderr(Stdio::inherit()).output()?;
     if !output.status.success() {
-        return Err(error("Could not compile the application for static HTML"));
+        return Err(error(failure));
     }
     let mut binaries = Vec::new();
     for line in output
@@ -45,9 +51,29 @@ pub fn compile(binary: Option<&str>, for_host: bool) -> Result<PathBuf> {
             binaries.push(PathBuf::from(path));
         }
     }
+    Ok(binaries)
+}
+
+pub fn compile(binary: Option<&str>, for_host: bool) -> Result<PathBuf> {
+    let mut binaries = compile_binaries(
+        binary,
+        true,
+        for_host,
+        "Could not compile the application for static HTML",
+    )?;
     if binaries.len() != 1 {
         return Err(error(
             "Static HTML requires an application binary. For multiple binaries set package.default-run.",
+        ));
+    }
+    Ok(binaries.remove(0))
+}
+
+pub fn compile_dev(binary: Option<&str>) -> Result<PathBuf> {
+    let mut binaries = compile_binaries(binary, false, false, "Could not compile the application")?;
+    if binaries.len() != 1 {
+        return Err(error(
+            "Development requires an application binary. For multiple binaries set package.default-run.",
         ));
     }
     Ok(binaries.remove(0))
