@@ -134,6 +134,10 @@ impl Drop for Dev {
 }
 
 fn fixture() -> tempfile::TempDir {
+    fixture_with_package(include_str!("../template/package.json"))
+}
+
+fn fixture_with_package(package_json: &str) -> tempfile::TempDir {
     let app = tempfile::tempdir().unwrap();
     let dir = app.path();
     for path in ["app", "src", "node_modules"] {
@@ -144,11 +148,7 @@ fn fixture() -> tempfile::TempDir {
         "[package]\nname = 'dev-fixture'\nversion = '0.1.0'\nedition = '2024'\n",
     )
     .unwrap();
-    fs::write(
-        dir.join("package.json"),
-        include_str!("../template/package.json"),
-    )
-    .unwrap();
+    fs::write(dir.join("package.json"), package_json).unwrap();
     fs::write(
         dir.join("app/page.tsx"),
         "export default function Home() { return <main>Hello one</main>; }\n",
@@ -289,30 +289,34 @@ PY
     app
 }
 
-#[test]
-fn dev_rebuilds_restarts_and_recovers_in_the_same_session() {
-    let app = fixture();
-    let dir = app.path();
+fn start_dev(dir: &Path, cache: &Path, log: &Path) -> Dev {
     let bin = dir.join("bin");
-    let cache = dir.to_path_buf().with_extension("cache");
-    let log = dir.join("dev.log");
-    let file = fs::File::create(&log).unwrap();
+    let file = fs::File::create(log).unwrap();
     let path = format!(
         "{}:{}",
         bin.display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut dev = Dev(Command::new(env!("CARGO_BIN_EXE_cargo-rustjx"))
+    Dev(Command::new(env!("CARGO_BIN_EXE_cargo-rustjx"))
         .args(["rustjx", "dev"])
         .current_dir(dir)
         .env("PATH", path)
-        .env("CARGO_HOME", &cache)
+        .env("CARGO_HOME", cache)
         .env("FAKE_RUN_MARKER", cache.join("ran-via-cargo"))
         .stdout(Stdio::from(file.try_clone().unwrap()))
         .stderr(Stdio::from(file))
         .process_group(0)
         .spawn()
-        .unwrap());
+        .unwrap())
+}
+
+#[test]
+fn dev_rebuilds_restarts_and_recovers_in_the_same_session() {
+    let app = fixture();
+    let dir = app.path();
+    let cache = dir.to_path_buf().with_extension("cache");
+    let log = dir.join("dev.log");
+    let mut dev = start_dev(dir, &cache, &log);
 
     let port = wait_port(dir);
     wait_for(port, "/", "Hello one");
@@ -390,6 +394,62 @@ fn dev_rebuilds_restarts_and_recovers_in_the_same_session() {
 }
 
 #[test]
+fn dev_stops_reinstalling_custom_dependencies_after_bootstrap() {
+    let app = fixture_with_package(
+        r#"{
+  "private": true,
+  "packageManager": "npm@10.9.8",
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "clsx": "2.1.1"
+  }
+}"#,
+    );
+    let dir = app.path();
+    let lock = "{\"lockfileVersion\":3,\"packages\":{}}\n";
+    fs::write(dir.join("package-lock.json"), lock).unwrap();
+    let cache = dir.to_path_buf().with_extension("cache");
+    let count = cache.join("npm-installs");
+    executable(
+        &dir.join("bin/npm"),
+        r#"#!/bin/sh
+set -eu
+n=0
+if [ -f "$CARGO_HOME/npm-installs" ]; then n=$(cat "$CARGO_HOME/npm-installs"); fi
+printf '%s\n' "$((n+1))" > "$CARGO_HOME/npm-installs"
+printf '{"lockfileVersion":3,"packages":{}}\n' > package-lock.json
+"#,
+    );
+    let log = dir.join("dev.log");
+    let mut dev = start_dev(dir, &cache, &log);
+
+    let port = wait_port(dir);
+    wait_for(port, "/", "Hello one");
+    assert_eq!(fs::read_to_string(&count).unwrap().trim(), "1");
+    let first = generation(port);
+
+    fs::write(
+        dir.join("app/page.tsx"),
+        "export default function Home() { return <main>Hello two</main>; }\n",
+    )
+    .unwrap();
+    let second = wait_generation(port, &first);
+    wait_for(port, "/", "Hello two");
+    assert_eq!(fs::read_to_string(&count).unwrap().trim(), "1");
+
+    fs::write(dir.join("app/style.css"), "body { color: red; }\n").unwrap();
+    wait_generation(port, &second);
+    wait_for(port, "/assets/style.css", "color: red");
+    assert_eq!(fs::read_to_string(&count).unwrap().trim(), "1");
+    assert!(
+        dev.0.try_wait().unwrap().is_none(),
+        "dev exited after rebuilds"
+    );
+    dev.stop();
+}
+
+#[test]
 fn dev_recovers_from_an_invalid_manifest_at_startup() {
     let app = fixture();
     let dir = app.path();
@@ -398,26 +458,9 @@ fn dev_recovers_from_an_invalid_manifest_at_startup() {
         "[package]\nname = 'dev-fixture'\nBROKEN_MANIFEST\n",
     )
     .unwrap();
-    let bin = dir.join("bin");
     let cache = dir.to_path_buf().with_extension("cache");
     let log = dir.join("dev.log");
-    let file = fs::File::create(&log).unwrap();
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        std::env::var("PATH").unwrap_or_default()
-    );
-    let mut dev = Dev(Command::new(env!("CARGO_BIN_EXE_cargo-rustjx"))
-        .args(["rustjx", "dev"])
-        .current_dir(dir)
-        .env("PATH", path)
-        .env("CARGO_HOME", &cache)
-        .env("FAKE_RUN_MARKER", cache.join("ran-via-cargo"))
-        .stdout(Stdio::from(file.try_clone().unwrap()))
-        .stderr(Stdio::from(file))
-        .process_group(0)
-        .spawn()
-        .unwrap());
+    let mut dev = start_dev(dir, &cache, &log);
 
     wait_log(&log, "simulated manifest failure");
     wait_log(&log, "dev: build failed");

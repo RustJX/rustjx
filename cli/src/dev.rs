@@ -9,6 +9,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use sha2::{Digest, Sha256};
+
 use crate::{Result, build, error, packages, prerender};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
@@ -18,8 +20,18 @@ const IGNORED: &[&str] = &["target", "node_modules", "dist", ".git"];
 // Editors and local services write these while the watcher runs; watching them
 // would feed the watcher its own output and rebuild in a loop.
 const IGNORED_SUFFIXES: &[&str] = &[".log", ".tmp", ".swp", ".swo", ".bak", ".port"];
+const DEPENDENCY_FILES: &[&str] = &[
+    "package.json",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
 
 type Stamp = (u128, u64);
+type Fingerprint = [u8; 32];
 type Snapshot = BTreeMap<PathBuf, Stamp>;
 
 #[cfg(unix)]
@@ -129,6 +141,25 @@ fn snapshot() -> Snapshot {
     files
 }
 
+fn dependency_fingerprint() -> Result<Fingerprint> {
+    let mut digest = Sha256::new();
+    for &path in DEPENDENCY_FILES {
+        digest.update(path.as_bytes());
+        match fs::read(path) {
+            Ok(bytes) => {
+                digest.update([1]);
+                digest.update((bytes.len() as u64).to_le_bytes());
+                digest.update(bytes);
+            }
+            Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => {
+                digest.update([0]);
+            }
+            Err(cause) => return Err(cause.into()),
+        }
+    }
+    Ok(digest.finalize().into())
+}
+
 fn check_child(child: &mut Option<Child>) {
     let Some(process) = child.as_mut() else {
         return;
@@ -233,19 +264,33 @@ fn preflight() -> Result<()> {
     Ok(())
 }
 
-fn rebuild() -> Result<Option<String>> {
-    build::assets(packages::Dependencies::Install, false)?;
+fn rebuild(installed: &mut Option<Fingerprint>) -> Result<Option<String>> {
+    let fingerprint = dependency_fingerprint()?;
+    if installed.as_ref() != Some(&fingerprint) {
+        packages::prepare(packages::Dependencies::Install)?;
+        *installed = Some(dependency_fingerprint()?);
+    }
+    build::assets(packages::Dependencies::Installed, false)?;
     let (_, _, binary) = crate::project()?;
     prerender::compile_dev(binary.as_deref())?;
     Ok(binary)
 }
 
-fn rebuild_until_stable(current: &mut Snapshot) -> Result<Option<String>> {
+fn rebuild_until_stable(
+    current: &mut Snapshot,
+    installed: &mut Option<Fingerprint>,
+) -> Result<Option<String>> {
     loop {
+        if signal::terminated() {
+            return Ok(None);
+        }
         let before = snapshot();
-        let result = rebuild();
+        let result = rebuild(installed);
         let after = snapshot();
         *current = after;
+        if signal::terminated() {
+            return Ok(None);
+        }
         if *current != before {
             continue;
         }
@@ -282,9 +327,14 @@ pub fn run() -> Result<()> {
         .map_or(0, |duration| duration.as_nanos());
     let mut generation = 0u64;
     let mut child = None;
+    let mut installed = None;
     let mut current = snapshot();
     while !signal::terminated() {
-        match rebuild_until_stable(&mut current) {
+        let result = rebuild_until_stable(&mut current, &mut installed);
+        if signal::terminated() {
+            break;
+        }
+        match result {
             Ok(binary) => {
                 stop_child(&mut child);
                 generation += 1;

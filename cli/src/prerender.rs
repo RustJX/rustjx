@@ -19,7 +19,9 @@ fn compile_binaries(
     failure: &str,
 ) -> Result<Vec<PathBuf>> {
     let mut cargo = Command::new("cargo");
-    cargo.arg("build").arg("--message-format=json-render-diagnostics");
+    cargo
+        .arg("build")
+        .arg("--message-format=json-render-diagnostics");
     if release {
         cargo.arg("--release");
     }
@@ -68,12 +70,7 @@ pub fn compile(binary: Option<&str>, for_host: bool) -> Result<PathBuf> {
 }
 
 pub fn compile_dev(binary: Option<&str>) -> Result<PathBuf> {
-    let mut binaries = compile_binaries(
-        binary,
-        false,
-        false,
-        "Could not compile the application",
-    )?;
+    let mut binaries = compile_binaries(binary, false, false, "Could not compile the application")?;
     if binaries.len() != 1 {
         return Err(error(
             "Development requires an application binary. For multiple binaries set package.default-run.",
